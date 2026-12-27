@@ -25,10 +25,16 @@ and a scriptable command-line tool.
 
 ## Highlights
 
-* **Formats**: open ZIP/ZIPX, 7z, RAR4/RAR5, TAR (+ gz/bz2/xz/zstd), GZ, BZ2,
-  XZ, ZST, LZH, CAB, ISO, ALZ, EGG and ZPAQ. Create ZIP, ZIPX, 7z, TAR, TGZ,
-  TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, LZH and self-extracting EXE. See
-  [Formats](#formats).
+* **Formats**: open ZIP/ZIPX, 7z, RAR, TAR and the compressed files that go
+  with it (gz, bz2, xz, zst, lzma, lz, lz4, br, Z), LZH, ARJ, CAB, ISO and UDF
+  images, MSI installers, DEB, RPM, CPIO, ALZ, EGG and ZPAQ. Create ZIP, ZIPX,
+  7z, TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, LZH and self-extracting EXE.
+  See [Formats](#formats).
+* **Recognised by content**: a RAR named `.zip`, a download without an
+  extension, `.jar` / `.apk` / `.docx` / `.cbr` files, and the archive inside
+  many `setup.exe` programs all open.
+* **Gets out what it can**: one damaged file or a missing volume doesn't stop
+  the rest. What failed is listed by name.
 * **Encryption**: AES-256 and AES-128 (WinZip format), legacy ZipCrypto, and
   7z AES-256 with optional header encryption ("Encrypt file names"), so file
   *names* stay hidden too.
@@ -50,8 +56,9 @@ and a scriptable command-line tool.
   back/forward/up, editable path bar, Sort and View menus, marquee selection,
   real shell file icons, and drag & drop in and out.
 * **Windows integration**: context menu ("Add to archive", "Extract here", …),
-  file associations, Start menu shortcut, `sz` on `PATH`, and AMSI malware
-  scanning before extraction.
+  file associations, Start menu shortcut, `sz` on `PATH`, AMSI malware
+  scanning before extraction, and the "downloaded from the internet" mark
+  carried over to extracted files.
 * **13 languages built in**: Arabic, Chinese (Simplified and Traditional),
   French, German, Hebrew, Indonesian, Japanese, Korean, Persian, Portuguese,
   Russian and Spanish. The language switches instantly, with no restart, and
@@ -143,6 +150,9 @@ Commands
   v   Verbosely list contents
   rn  Rename a file inside the archive (rn <archive> <old> <new>)
 
+<files> of x and e are names inside the archive: a file, a folder with
+everything in it, or a pattern such as *.jpg.
+
 Switches
   -              Stop switch scanning
   -l:<0..9>      Compression level (0 = store, 5 = default, 9 = maximum)
@@ -168,30 +178,41 @@ sz c -l:9 -p:secret photos.zip .\photos
 sz c -fmt:7z -v:100MB backup.7z .\projects
 sz c -m:ppmd -l:9 logs.7z .\logs
 sz x backup.7z.001 -o:D:\restore -aoa
+sz x photos.rar 2024 *.raw -o:D:\photos
 sz t -p:secret photos.zip
 sz rn photos.zip "old/name.jpg" "new/name.jpg"
 ```
 
+The exit code is 1 when anything went wrong, including single files that could
+not be read (the others are still extracted).
+
 ## Formats
+
+The type is recognised by the contents, whatever the file is called.
 
 | Format | Open / extract | Create | Notes |
 | --- | --- | --- | --- |
-| ZIP | ✅ | ✅ | edit in place, AES, ZipCrypto, ZIP64, comments, split volumes; Deflate or Zopfli |
+| ZIP (JAR, APK, DOCX, CBZ, …) | ✅ | ✅ | edit in place, AES, ZipCrypto, ZIP64, comments, split volumes; Deflate or Zopfli |
 | ZIPX | ✅ | ✅ | AES-256 with LZMA / BZip2 / Deflate64 / Zstd members |
 | 7z | ✅ | ✅ | edit (recompresses), AES-256, header encryption, split volumes; LZMA2, PPMd, Zstandard, Brotli or LZ4 |
 | TAR, TGZ, TBZ2, TXZ, TZST | ✅ | ✅ | edit (headers, permissions and links kept) |
 | GZ, BZ2, XZ, ZST | ✅ | ✅ | single file; original name restored from the header |
-| RAR4 / RAR5 | ✅ | ❌ | multi-volume supported; there is no free RAR encoder |
+| LZMA, LZ, LZ4, BR, Z | ✅ | ❌ | single file or TAR (`.tar.lz4`, `.tlz`, `.taz`, …) |
+| RAR | ✅ | ❌ | versions 1.5 to 7: multi-volume, solid, encrypted (names too), comments; there is no free RAR encoder |
 | LZH / LHA | ✅ | ✅ | `-lh5-` (levels 1–6) or `-lh7-` (7–9), Unicode names, CRC checked on extract |
-| CAB | ✅ | ❌ | MSZIP, Quantum, LZX |
-| ISO | ✅ | ❌ | ISO 9660, Joliet and Rock Ridge (long names, permissions, symlinks), files over 4 GB |
-| SFX (EXE) | ✅ | ✅ | ZIP payload + `superzip-sfx.exe` stub, custom title / message / run command |
+| ARJ | ✅ | ❌ | all methods; not encrypted or multi-volume |
+| CAB | ✅ | ❌ | MSZIP and LZX; not Quantum, and one cabinet of a set at a time |
+| MSI | ✅ | ❌ | files under the folders they would be installed to, nothing is run |
+| ISO, UDF | ✅ | ❌ | ISO 9660, Joliet and Rock Ridge (long names, permissions, symlinks), UDF 1.02 to 2.50, files over 4 GB |
+| DEB, RPM, CPIO, AR | ✅ | ❌ | packages show the files they install; `DEBIAN/` holds a DEB's control files |
+| EXE | ✅ | ✅ | opens the ZIP, 7z, RAR or CAB inside installers and self-extracting programs; creates ZIP payload + `superzip-sfx.exe` stub, custom title / message / run command |
+| Split files (`.001`, `.002`, …) | ✅ | ✅ | any format cut into pieces |
 | ALZ | ✅ | ❌ | Store, Deflate, ALZip BZip2, ZipCrypto, split volumes (`.alz`, `.a00`, …) |
 | EGG | ✅ | ❌ | Deflate, BZip2, LZMA, solid, split volumes, ZipCrypto / AES / LEA; AZO compression is not supported |
 | ZPAQ | ✅ | ❌ | all compression levels; shows the latest version of each file; encrypted archives are not supported |
 
-Not implemented yet: an auto-updater. See the
-[Roadmap](#roadmap).
+Not supported yet: WIM, SquashFS, DMG and VHD images, NSIS and Inno Setup
+installer scripts, and an auto-updater. See the [Roadmap](#roadmap).
 
 ## Roadmap
 
@@ -215,6 +236,9 @@ anything large, so we can agree on the approach.
 - [x] Rock Ridge extensions for ISO (long names, permissions)
 - [x] Offer PPMd, LZ4 and Brotli when creating 7z archives
 - [x] Zopfli for maximum-compression ZIP
+- [x] Open ARJ, MSI, DEB, RPM, CPIO, UDF, LZMA, LZIP, LZ4, Brotli and `.Z`
+- [ ] Open WIM, SquashFS, DMG and VHD images
+- [ ] Quantum compression and multi-part sets in CAB
 - [ ] AZO compression in EGG archives (proprietary, no open decoder)
 - [ ] Encrypted ZPAQ archives
 
@@ -251,6 +275,12 @@ anything large, so we can agree on the approach.
 * Extraction rejects `..` components, drive letters, Windows device names and
   reserved characters, and uses `\\?\` paths for names longer than 260
   characters.
+* A file downloaded from the internet carries a mark that makes Windows warn
+  before running it. Files extracted from it, previewed in other apps or
+  dragged out get the same mark.
+* Damaged and malicious archives are expected: `tests/formats.rs` breaks an
+  archive of every format in random ways and checks that reading it ends with
+  an error, not a crash.
 * With **Check malware before extraction** turned on, the archive is scanned
   through the Windows Antimalware Scan Interface (AMSI) before anything is
   extracted.
@@ -259,7 +289,8 @@ anything large, so we can agree on the approach.
 
 ```
 src/
-  engine/        archive backends (zip, 7z, tar, stream, rar, cab, lzh, iso, alz, egg, zpaq)
+  engine/        archive backends (one file per format; `members.rs` lists,
+                 extracts and tests all formats that only need a reader)
                  plus volume reader, repair and password recovery
   ui/            egui interface: main window, dialogs, settings, password manager
   installer/     per-user setup: registry, shortcuts, setup window
@@ -274,8 +305,8 @@ src/
   platform.rs    Windows integration: system theme, title bar, Recycle Bin
   bin/           superzip (GUI), sz (CLI), superzip-sfx (SFX stub), superzip-setup
 langs/           bundled translations and the generated English.lang template
-tests/           headless UI, theme, setup, translation and Markdown tests
-tools/           screenshot helper for docs/img
+tests/           every format, damage, headless UI, setup and translation tests
+tools/           test fixture builders, screenshot helper for docs/img
 ```
 
 The engine reads metadata first: opening an archive only parses headers, and
@@ -296,8 +327,8 @@ PARTICULAR PURPOSE.
 
 ### Additional permission for UnRAR
 
-RAR extraction uses the [`unrar`](https://crates.io/crates/unrar) crate, which
-bundles RARLAB's UnRAR source code. UnRAR is distributed under its own
+RAR extraction uses the [`unrar_sys`](https://crates.io/crates/unrar_sys) crate,
+which bundles RARLAB's UnRAR source code. UnRAR is distributed under its own
 freeware license, which is not GPL-compatible. As an additional permission
 under section 7 of the GNU GPL version 3:
 

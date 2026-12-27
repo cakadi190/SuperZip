@@ -171,3 +171,19 @@ fn streaming_format() {
         check(&path, &data_files(), "data/");
     }
 }
+
+/// ZPAQ archives carry programs that rebuild the data. When damage turns one
+/// into an endless loop, reading must still come back with an error.
+#[test]
+fn endless_programs_are_stopped() {
+    for name in ["endless1.zpaq", "endless2.zpaq"] {
+        let result = engine::open(&dir().join(name), &ReadCtx::default())
+            .and_then(|info| engine::test(&info, &job()))
+            .map(|stats| stats.warnings);
+        match result {
+            Err(SzError::Broken(_)) => {}
+            Ok(w) if !w.is_empty() => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}

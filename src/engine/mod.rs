@@ -3,18 +3,27 @@
 pub mod alz;
 mod alz_bzip2;
 mod alzegg;
-pub mod cab;
+pub(crate) mod ar;
+pub(crate) mod arj;
+mod cab;
+pub(crate) mod codec;
+pub(crate) mod cpio;
 pub mod egg;
-pub mod iso;
+mod iso;
 pub mod lzh;
 pub mod lzh_write;
+mod members;
+pub(crate) mod msi;
 pub mod rar;
 pub mod recover;
 pub mod repair;
+pub(crate) mod rpm;
 pub mod sevenz;
+pub(crate) mod sfx;
 pub mod stream;
 pub mod tar_backend;
 pub mod text;
+mod udf;
 pub mod volreader;
 pub mod zip_backend;
 pub mod zipspan;
@@ -135,6 +144,9 @@ impl Progress {
 #[derive(Clone)]
 pub struct Job {
     pub p: Arc<Progress>,
+    /// Internet zone of the archive being extracted; written to every file
+    /// so Windows keeps warning about programs that came from the web.
+    zone: Option<u8>,
 }
 
 impl Job {
@@ -142,7 +154,11 @@ impl Job {
         if let Ok(mut s) = p.started.lock() {
             *s = Some(Instant::now());
         }
-        Self { p }
+        Self { p, zone: None }
+    }
+
+    fn with_zone(&self, zone: Option<u8>) -> Self {
+        Self { p: self.p.clone(), zone }
     }
 
     pub fn set_totals(&self, files: usize, bytes: u64) {
@@ -226,6 +242,9 @@ pub struct ArchiveInfo {
     pub encrypted: bool,
     /// Some formats carry an archive level attribute block.
     pub host_os: Option<String>,
+    /// Problems met while reading the list (a missing volume, a truncated
+    /// download). The entries that could be read are still there.
+    pub warnings: Vec<String>,
 }
 
 impl ArchiveInfo {
@@ -254,44 +273,57 @@ pub fn open(path: &Path, ctx: &ReadCtx) -> Result<ArchiveInfo> {
             path.display()
         )));
     }
-    let format = Format::detect(path);
+    let mut format = Format::detect(path);
     // Resolve the on-disk chain of split volumes.
-    let volumes = match format {
-        Format::Zip | Format::ZipX => volreader::volume_list(path),
-        Format::SevenZ => {
-            let v = volreader::volume_list(path);
-            v
-        }
+    let mut volumes = match format {
+        Format::Zip | Format::ZipX | Format::SevenZ => volreader::volume_list(path),
         Format::Alz => alz::volume_list(path),
         Format::Egg => egg::volume_list(path),
-        _ => vec![path.to_path_buf()],
+        Format::Rar4 | Format::Rar5 => rar::volume_list(path),
+        _ => volreader::numbered_volumes(path),
     };
-    let effective = if format == Format::Zip || format == Format::ZipX {
-        volumes.last().cloned().unwrap_or_else(|| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
+    let effective = match format {
+        Format::Zip | Format::ZipX => volumes.last(),
+        // Reading starts at the first part, whichever one was opened.
+        Format::Rar4 | Format::Rar5 => volumes.first(),
+        _ => None,
+    }
+    .cloned()
+    .unwrap_or_else(|| path.to_path_buf());
 
+    let mut warnings = Vec::new();
     let (entries, comment, solid) = match format {
         Format::Zip | Format::ZipX => zip_backend::list(&effective, &volumes, ctx)?,
-        Format::SevenZ => sevenz::list(&effective, &volumes, ctx)?,
-        Format::Tar | Format::Tgz | Format::Tbz2 | Format::Txz | Format::Tzst => {
-            tar_backend::list(path, format, ctx)?
+        Format::SevenZ => sevenz::list(path, ctx)?,
+        Format::Rar4 | Format::Rar5 => {
+            let l = rar::list(&effective, ctx)?;
+            // A lone archive next to one named like a part of it.
+            if !l.volume {
+                volumes = vec![effective.clone()];
+            }
+            warnings = l.warnings;
+            if effective != path {
+                format = Format::detect(&effective);
+            }
+            (l.entries, l.comment, l.solid)
         }
-        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => stream::list(path, format)?,
-        Format::Rar4 | Format::Rar5 => rar::list(path, ctx)?,
-        Format::Cab => cab::list(path)?,
         Format::Lzh => lzh::list(path, ctx)?,
-        Format::Iso => iso::list(path)?,
         Format::Alz => alz::list(path, ctx)?,
         Format::Egg => egg::list(path, ctx)?,
         Format::Zpaq => zpaq::list(path, ctx)?,
-        Format::Unsupported => {
-            return Err(SzError::Format(format!(
-                "Unknown file format ({})",
-                path.display()
-            )))
-        }
+        _ => match members::walker(format) {
+            Some(walk) => {
+                let (entries, w) = members::list(&*walk, path, ctx)?;
+                warnings = w;
+                (entries, None, false)
+            }
+            None => {
+                return Err(SzError::Format(format!(
+                    "Unknown file format ({})",
+                    path.display()
+                )))
+            }
+        },
     };
 
     let encrypted = entries.iter().any(|e| e.encrypted);
@@ -305,6 +337,7 @@ pub fn open(path: &Path, ctx: &ReadCtx) -> Result<ArchiveInfo> {
         ctx: ctx.clone(),
         encrypted,
         host_os: None,
+        warnings,
     })
 }
 
@@ -357,22 +390,20 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
     job.set_title(if plan.all { "Extracting" } else { "Extracting selected" });
 
     std::fs::create_dir_all(&plan.dest)?;
+    let job = &job.with_zone(zone_of(&info.path));
 
     let mut stats = match info.format {
         Format::Zip | Format::ZipX => zip_backend::extract(info, plan, job)?,
         Format::SevenZ => sevenz::extract(info, plan, job)?,
-        Format::Tar | Format::Tgz | Format::Tbz2 | Format::Txz | Format::Tzst => {
-            tar_backend::extract(info, plan, job)?
-        }
-        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => stream::extract(info, plan, job)?,
         Format::Rar4 | Format::Rar5 => rar::extract(info, plan, job)?,
-        Format::Cab => cab::extract(info, plan, job)?,
         Format::Lzh => lzh::extract(info, plan, job)?,
-        Format::Iso => iso::extract(info, plan, job)?,
         Format::Alz => alz::extract(info, plan, job)?,
         Format::Egg => egg::extract(info, plan, job)?,
         Format::Zpaq => zpaq::extract(info, plan, job)?,
-        _ => return Err(SzError::Unsupported("This format cannot be extracted".into())),
+        other => match members::walker(other) {
+            Some(walk) => members::extract(&*walk, info, plan, job)?,
+            None => return Err(SzError::Unsupported("This format cannot be extracted".into())),
+        },
     };
     stats.elapsed = started.elapsed().as_secs_f64();
 
@@ -390,34 +421,21 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
 /// Decode every entry to validate CRCs and structure.
 pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
     let started = Instant::now();
-    let plan = ExtractPlan {
-        dest: std::env::temp_dir().join("superzip-test"),
-        all: true,
-        names: HashSet::new(),
-        overwrite: OverwritePolicy::Skip,
-        flat: false,
-        password: info.ctx.password.clone(),
-        delete_after: false,
-    };
     job.set_totals(info.entries.len(), info.total_size());
     job.set_title("Testing archive");
     let mut stats = match info.format {
         Format::Zip | Format::ZipX => zip_backend::test(info, job)?,
         Format::SevenZ => sevenz::test(info, job)?,
-        Format::Tar | Format::Tgz | Format::Tbz2 | Format::Txz | Format::Tzst => {
-            tar_backend::test(info, job)?
-        }
-        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => stream::test(info, job)?,
         Format::Rar4 | Format::Rar5 => rar::test(info, job)?,
-        Format::Cab => cab::test(info, job)?,
         Format::Lzh => lzh::test(info, job)?,
-        Format::Iso => iso::test(info, job)?,
         Format::Alz => alz::test(info, job)?,
         Format::Egg => egg::test(info, job)?,
         Format::Zpaq => zpaq::test(info, job)?,
-        _ => return Err(SzError::Unsupported("This format cannot be tested".into())),
+        other => match members::walker(other) {
+            Some(walk) => members::test(&*walk, info, job)?,
+            None => return Err(SzError::Unsupported("This format cannot be tested".into())),
+        },
     };
-    let _ = plan;
     stats.elapsed = started.elapsed().as_secs_f64();
     Ok(stats)
 }
@@ -427,18 +445,15 @@ pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
     match info.format {
         Format::Zip | Format::ZipX => zip_backend::read_entry(info, name),
         Format::SevenZ => sevenz::read_entry(info, name),
-        Format::Tar | Format::Tgz | Format::Tbz2 | Format::Txz | Format::Tzst => {
-            tar_backend::read_entry(info, name)
-        }
-        Format::Gz | Format::Bz2 | Format::Xz | Format::Zst => stream::read_entry(info, name),
         Format::Rar4 | Format::Rar5 => rar::read_entry(info, name),
-        Format::Cab => cab::read_entry(info, name),
         Format::Lzh => lzh::read_entry(info, name),
-        Format::Iso => iso::read_entry(info, name),
         Format::Alz => alz::read_entry(info, name),
         Format::Egg => egg::read_entry(info, name),
         Format::Zpaq => zpaq::read_entry(info, name),
-        _ => Err(SzError::Unsupported("Cannot read this entry".into())),
+        other => match members::walker(other) {
+            Some(walk) => members::read_entry(&*walk, info, name),
+            None => Err(SzError::Unsupported("Cannot read this entry".into())),
+        },
     }
 }
 
@@ -945,6 +960,98 @@ pub fn long_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// An output file being written. Backends that push data (UnRAR) use it
+/// directly; the others go through [`save_stream`].
+pub(crate) struct SaveFile {
+    out: Option<File>,
+    path: PathBuf,
+    written: u64,
+    zone: Option<u8>,
+}
+
+impl SaveFile {
+    /// Pick the target path under the overwrite policy and create the file.
+    /// `None` means the entry is skipped.
+    pub(crate) fn create(
+        job: &Job,
+        root: &Path,
+        name: &str,
+        flat: bool,
+        policy: OverwritePolicy,
+    ) -> Result<Option<Self>> {
+        let Some(path) = destination(root, name, flat) else {
+            return Ok(None);
+        };
+        let mut path = long_path(&path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            let free_name = |path: &Path| {
+                let dir = path.parent().unwrap_or(Path::new("."));
+                let base = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into());
+                crate::model::unique_path(dir, &base)
+            };
+            match policy {
+                OverwritePolicy::Skip => {
+                    job.file_done();
+                    return Ok(None);
+                }
+                OverwritePolicy::Rename => path = free_name(&path),
+                _ => {}
+            }
+            if path.is_dir() {
+                path = free_name(&path);
+            }
+        }
+        let out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|e| SzError::Format(format!("Cannot create {}: {e}", path.display())))?;
+        Ok(Some(Self {
+            out: Some(out),
+            path,
+            written: 0,
+            zone: job.zone,
+        }))
+    }
+
+    pub(crate) fn write(&mut self, job: &Job, data: &[u8]) -> Result<()> {
+        if let Some(out) = self.out.as_mut() {
+            out.write_all(data)?;
+        }
+        self.written += data.len() as u64;
+        job.add_bytes(data.len() as u64);
+        Ok(())
+    }
+
+    /// Close the file and stamp it. Returns its path and size.
+    pub(crate) fn finish(mut self, job: &Job, mtime: Option<i64>) -> (PathBuf, u64) {
+        self.out = None;
+        // The zone mark counts as a write, so the time is set after it.
+        if let Some(zone) = self.zone {
+            set_zone(&self.path, zone);
+        }
+        if let Some(t) = mtime {
+            let tt = filetime::FileTime::from_unix_time(t, 0);
+            let _ = filetime::set_file_mtime(&self.path, tt);
+        }
+        job.file_done();
+        (std::mem::take(&mut self.path), self.written)
+    }
+
+    /// Drop a file whose data turned out to be damaged.
+    pub(crate) fn discard(mut self) {
+        self.out = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Write one member from `reader` into the destination tree.
 #[allow(clippy::too_many_arguments)]
 pub fn save_stream<R: Read>(
@@ -956,84 +1063,104 @@ pub fn save_stream<R: Read>(
     mtime: Option<i64>,
     flat: bool,
     policy: OverwritePolicy,
-    mut reader: R,
+    reader: R,
 ) -> Result<SaveOutcome> {
-    job.check()?;
-    let Some(mut path) = destination(root, name, flat) else {
-        return Ok(SaveOutcome::Skipped);
-    };
-    if is_dir {
-        let _ = std::fs::create_dir_all(long_path(&path));
-        job.file_done();
-        return Ok(SaveOutcome::Written(0));
-    }
-    path = long_path(&path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let exists = path.exists();
-    if exists {
-        match policy {
-            OverwritePolicy::Skip => {
-                job.file_done();
-                return Ok(SaveOutcome::Skipped);
-            }
-            OverwritePolicy::Rename => {
-                let dir = path.parent().unwrap_or(Path::new("."));
-                let base = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".into());
-                path = crate::model::unique_path(dir, &base);
-            }
-            _ => {}
-        }
-        if path.is_dir() {
-            let dir = path.parent().unwrap_or(Path::new("."));
-            let base = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".into());
-            path = crate::model::unique_path(dir, &base);
-        }
-    }
-
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| SzError::Format(format!("Cannot create {}: {e}", path.display())))?;
-
-    let mut buf = vec![0u8; 128 * 1024];
-    let mut written = 0u64;
-    loop {
-        job.check()?;
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                return Err(SzError::Io(e));
-            }
-        };
-        if let Err(e) = out.write_all(&buf[..n]) {
-            let _ = std::fs::remove_file(&path);
-            return Err(SzError::Io(e));
-        }
-        written += n as u64;
-        job.add_bytes(n as u64);
-    }
-    drop(out);
-
-    if let Some(t) = mtime {
-        let tt = filetime::FileTime::from_unix_time(t, 0);
-        let _ = filetime::set_file_mtime(&path, tt);
-    }
-    job.file_done();
     let _ = size;
-    Ok(SaveOutcome::Written(written))
+    job.check()?;
+    if is_dir {
+        return Ok(save_dir(job, root, name, flat));
+    }
+    Ok(match save_file(job, root, name, mtime, flat, policy, reader)? {
+        Some((_, n)) => SaveOutcome::Written(n),
+        None => SaveOutcome::Skipped,
+    })
+}
+
+pub(crate) fn save_dir(job: &Job, root: &Path, name: &str, flat: bool) -> SaveOutcome {
+    // Without folder names there is no folder to make.
+    let path = if flat { None } else { destination(root, name, false) };
+    let Some(path) = path else {
+        return SaveOutcome::Skipped;
+    };
+    let _ = std::fs::create_dir_all(long_path(&path));
+    job.file_done();
+    SaveOutcome::Written(0)
+}
+
+/// Like [`save_stream`] for a file, returning where it was written.
+///
+/// A failing reader means damaged data and is reported as
+/// [`SzError::Broken`]; callers may carry on with the next entry. Every
+/// other error (disk full, no access) is about the destination.
+pub(crate) fn save_file<R: Read>(
+    job: &Job,
+    root: &Path,
+    name: &str,
+    mtime: Option<i64>,
+    flat: bool,
+    policy: OverwritePolicy,
+    mut reader: R,
+) -> Result<Option<(PathBuf, u64)>> {
+    let Some(mut file) = SaveFile::create(job, root, name, flat, policy)? else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let step = job.check().and_then(|_| match reader.read(&mut buf) {
+            Ok(n) => file.write(job, &buf[..n]).map(|_| n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(usize::MAX),
+            Err(e) => Err(SzError::Broken(format!("{name}: {e}"))),
+        });
+        match step {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                file.discard();
+                return Err(e);
+            }
+        }
+    }
+    Ok(Some(file.finish(job, mtime)))
+}
+
+// ---------------------------------------------------------------------------
+// Mark of the Web
+// ---------------------------------------------------------------------------
+
+/// The internet zone Windows recorded for a downloaded file: 3 (Internet)
+/// or 4 (Restricted). Trusted and local zones need no mark.
+pub fn zone_of(path: &Path) -> Option<u8> {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let mut text = String::new();
+    File::open(ads).ok()?.take(4096).read_to_string(&mut text).ok()?;
+    let zone: u8 = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ZoneId="))?
+        .trim()
+        .parse()
+        .ok()?;
+    (3..=4).contains(&zone).then_some(zone)
+}
+
+/// Best effort: FAT and network drives have no alternate streams.
+pub fn set_zone(path: &Path, zone: u8) {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let _ = std::fs::write(ads, format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"));
+}
+
+/// Files that failed during an extraction or test that kept going.
+///
+/// One damaged file must not hold back the rest of the archive, but if
+/// nothing at all came out the first problem is the result.
+pub(crate) fn settle(stats: Stats) -> Result<Stats> {
+    if stats.files == 0 && stats.skipped == 0 {
+        if let Some(first) = stats.warnings.first() {
+            return Err(SzError::Broken(first.clone()));
+        }
+    }
+    Ok(stats)
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,8 +1340,17 @@ fn rebuild(
 /// written to a staging folder first, so a failure leaves the old set.
 fn replace_archive(info: &ArchiveInfo, tmp: &Path) -> Result<()> {
     let fail = |e: std::io::Error| SzError::Format(format!("Cannot replace the archive: {e}"));
+    // The new file must not lose the "from the internet" mark.
+    let zone = zone_of(&info.path);
+    let mark = |p: &Path| {
+        if let Some(z) = zone {
+            set_zone(p, z);
+        }
+    };
     if info.volumes.len() <= 1 {
-        return std::fs::rename(tmp, &info.path).map_err(fail);
+        std::fs::rename(tmp, &info.path).map_err(fail)?;
+        mark(&info.path);
+        return Ok(());
     }
     let first = &info.volumes[0];
     let size = std::fs::metadata(first).map_err(fail)?.len();
@@ -1257,7 +1393,9 @@ fn replace_archive(info: &ArchiveInfo, tmp: &Path) -> Result<()> {
         std::fs::remove_file(old).map_err(fail)?;
     }
     for new in &made {
-        std::fs::rename(new, dir.join(file_name(new))).map_err(fail)?;
+        let to = dir.join(file_name(new));
+        std::fs::rename(new, &to).map_err(fail)?;
+        mark(&to);
     }
     let _ = std::fs::remove_dir_all(&stage);
     Ok(())
@@ -1329,6 +1467,20 @@ pub fn open_read(path: &Path) -> Result<File> {
         };
         SzError::Format(msg)
     })
+}
+
+/// The bytes of an archive: joined from its `.001`, `.002`, … pieces, or
+/// taken from inside a self-extracting program.
+pub(crate) fn open_source(path: &Path) -> Result<Box<dyn volreader::ReadSeek>> {
+    let volumes = volreader::numbered_volumes(path);
+    if volumes.len() > 1 {
+        return read_seek(path, &volumes);
+    }
+    let file = open_read(path)?;
+    match sfx::find(path) {
+        Some(p) => Ok(Box::new(zip_backend::SubFile::open(path, p.start, p.len)?)),
+        None => Ok(Box::new(file)),
+    }
 }
 
 pub fn read_seek(path: &Path, volumes: &[PathBuf]) -> Result<Box<dyn volreader::ReadSeek>> {

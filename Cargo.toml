@@ -75,7 +75,18 @@ xz2 = "0.1"
 zstd = "0.14"
 delharc = "0.8"
 cab = "0.6"
-unrar = "0.5"
+# RARLAB's UnRAR, called directly (see engine/rar.rs).
+unrar_sys = "0.5.8"
+# CAB block decoders (MSZIP and LZX), also used for cabinets inside MSI files.
+miniz_oxide = "0.8"
+lzxd = "0.2.7"
+# Windows Installer databases
+msi = "0.11"
+# extra single-stream compressors
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode", "frame"] }
+brotli = "9"
+memchr = "2"
+crc32fast = "1"
 filetime = "0.2"
 
 # ---- text encoding (legacy zip code pages) ----
@@ -122,6 +133,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Antimalware",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_Graphics_Dwm",

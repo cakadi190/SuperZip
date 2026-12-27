@@ -31,7 +31,7 @@ use super::alzegg::{
     clean_name, data_error, filetime_to_local, map_err, password_candidates, unix_to_local,
     SharedDecrypt, Span, SpanReader, StreamDecrypt, ZipCrypto,
 };
-use super::{save_stream, ArchiveInfo, ExtractPlan, Job, ReadCtx, Result, SaveOutcome, Stats};
+use super::{save_stream, settle, ArchiveInfo, ExtractPlan, Job, ReadCtx, Result, SaveOutcome, Stats};
 use crate::model::Entry;
 use crate::SzError;
 
@@ -1213,10 +1213,21 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
                 unsupported = Some(SzError::Unsupported(m));
                 continue;
             }
+            Err(SzError::Broken(m)) => {
+                stats.warnings.push(format!("{}: {m}", f.name));
+                continue;
+            }
             Err(e) => return Err(e),
         };
-        let out = save_stream(job, &plan.dest, &f.name, false, f.size, mtime, plan.flat, plan.overwrite, reader)
-            .map_err(map_err)?;
+        let saved = save_stream(job, &plan.dest, &f.name, false, f.size, mtime, plan.flat, plan.overwrite, reader)
+            .map_err(map_err);
+        let out = match saved {
+            Err(SzError::Broken(m)) if f.crypt.is_none() => {
+                stats.warnings.push(m);
+                continue;
+            }
+            r => r?,
+        };
         match out {
             SaveOutcome::Written(n) => {
                 stats.files += 1;
@@ -1237,7 +1248,7 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
             return Err(e);
         }
     }
-    Ok(stats)
+    settle(stats)
 }
 
 fn drain<R: Read>(mut r: R, job: &Job, stats: &mut Stats) -> Result<()> {

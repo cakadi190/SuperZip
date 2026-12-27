@@ -160,6 +160,19 @@ pub fn volume_list(path: &Path) -> Vec<PathBuf> {
     vec![path.to_path_buf()]
 }
 
+/// `path` and its siblings if it is `name.001`, `name.002`, …; else just it.
+pub fn numbered_volumes(path: &Path) -> Vec<PathBuf> {
+    let numbered = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.len() == 3 && e.bytes().all(|b| b.is_ascii_digit()));
+    if numbered {
+        volume_list(path)
+    } else {
+        vec![path.to_path_buf()]
+    }
+}
+
 /// Split `src` into volumes and remove the source file.
 ///
 /// * ZIP style: `name.z01`, `name.z02`, ..., `name.zip` (the last part).

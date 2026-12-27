@@ -7,7 +7,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use superzip::engine::{self, CreatePlan, EncKind, ExtractPlan, Job, Progress, ReadCtx};
+use superzip::engine::{
+    self, ArchiveInfo, CreatePlan, EncKind, ExtractPlan, Job, Progress, ReadCtx, Stats,
+};
 use superzip::format::Format;
 use superzip::model::format_size;
 use superzip::settings::{parse_size, OverwritePolicy};
@@ -47,6 +49,15 @@ Usage:
   v : Verbosely list contents of archive
   rn: Rename a file inside the archive (rn <archive> <old> <new>)
 
+  <files> of x and e are names inside the archive: a file, a folder with
+  everything in it, or a pattern such as *.jpg. Without any, everything is
+  extracted. An existing folder on disk is taken for <path_to_extract>;
+  use -o: to keep the two apart.
+
+  The type of an archive is recognised by its contents, not its name.
+  Damaged files are reported, the others are still extracted, and the exit
+  code is 1.
+
 <Switches>
   -             Stop switch scanning
   -l:<0...9>    Set compression level (0:store, 5:default, 9:maximal)
@@ -61,7 +72,7 @@ Usage:
   -p:password   Set password
   -o:dir        Specify the target folder
   -y            Assume Yes on all queries
-  -fmt:fmt      Specify the archive format
+  -fmt:fmt      Specify the format of a new archive
                 (zip, zipx, 7z, tar, tgz, tbz, txz, tzst, gz, bz2, xz, zst, lzh)
   -v:size       Specify the volume size (-v:1000000 -v:1440k -v:100MB ...)
   -target:auto  Extract to the target path smartly
@@ -169,14 +180,55 @@ fn main() {
     std::process::exit(code);
 }
 
-fn cmd_list(path: &Path, o: &Opts, verbose: bool) -> i32 {
-    let info = match engine::open(path, &read_ctx(o)) {
-        Ok(i) => i,
+/// Open an archive, reporting errors and problems with its list of files.
+fn open(path: &Path, o: &Opts) -> Option<ArchiveInfo> {
+    match engine::open(path, &read_ctx(o)) {
+        Ok(info) => {
+            for w in &info.warnings {
+                eprintln!("warning: {w}");
+            }
+            Some(info)
+        }
         Err(e) => {
             eprintln!("error: {e}");
-            return 1;
+            None
         }
-    };
+    }
+}
+
+/// Report the files that failed. The exit code is 1 when there are any.
+fn finish(stats: &Stats) -> i32 {
+    for w in &stats.warnings {
+        eprintln!("error: {w}");
+    }
+    i32::from(!stats.warnings.is_empty())
+}
+
+/// Entries named on the command line: exact names, folders with everything
+/// in them, and `*` / `?` patterns.
+fn matching(info: &ArchiveInfo, wanted: &[String]) -> HashSet<String> {
+    let lower: Vec<String> = wanted
+        .iter()
+        .map(|w| w.trim_end_matches('/').to_lowercase())
+        .collect();
+    info.entries
+        .iter()
+        .filter(|e| {
+            let name = e.name.trim_end_matches('/').to_lowercase();
+            let base = name.rsplit('/').next().unwrap_or(&name);
+            lower.iter().any(|w| {
+                name == *w
+                    || name.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/'))
+                    || (w.contains(['*', '?'])
+                        && (engine::glob_match(w, &name) || engine::glob_match(w, base)))
+            })
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn cmd_list(path: &Path, o: &Opts, verbose: bool) -> i32 {
+    let Some(info) = open(path, o) else { return 1 };
     println!(
         "Archive: {}  [{}]",
         info.path.display(),
@@ -241,18 +293,16 @@ fn cmd_list(path: &Path, o: &Opts, verbose: bool) -> i32 {
 }
 
 fn cmd_extract(archive: &Path, files: &[PathBuf], o: &Opts, flat: bool) -> i32 {
-    let ctx = read_ctx(o);
-    let info = match engine::open(archive, &ctx) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
+    let Some(info) = open(archive, o) else { return 1 };
+    // Without -o: an existing folder on the command line is the target.
+    let dest_arg = match &o.out_dir {
+        Some(_) => PathBuf::new(),
+        None => files.iter().find(|p| p.is_dir()).cloned().unwrap_or_default(),
     };
     let mut dest = o
         .out_dir
         .clone()
-        .or_else(|| files.iter().find(|p| p.is_dir()).cloned())
+        .or_else(|| Some(dest_arg.clone()).filter(|p| !p.as_os_str().is_empty()))
         .unwrap_or_else(|| {
             archive
                 .parent()
@@ -275,14 +325,19 @@ fn cmd_extract(archive: &Path, files: &[PathBuf], o: &Opts, flat: bool) -> i32 {
         }
         _ => {}
     }
-    let names: HashSet<String> = files
+    let wanted: Vec<String> = files
         .iter()
-        .filter(|p| !p.is_dir())
+        .filter(|p| **p != dest_arg)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect();
+    let names = matching(&info, &wanted);
+    if names.is_empty() && !wanted.is_empty() {
+        eprintln!("error: no matching files in the archive");
+        return 1;
+    }
     let plan = ExtractPlan {
         dest,
-        all: names.is_empty(),
+        all: wanted.is_empty(),
         names,
         overwrite: o.overwrite.unwrap_or(OverwritePolicy::Overwrite),
         flat: flat || o.flat,
@@ -293,7 +348,7 @@ fn cmd_extract(archive: &Path, files: &[PathBuf], o: &Opts, flat: bool) -> i32 {
     match engine::extract(&info, &plan, &job) {
         Ok(stats) => {
             println!("{}", stats.summary());
-            0
+            finish(&stats)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -303,24 +358,14 @@ fn cmd_extract(archive: &Path, files: &[PathBuf], o: &Opts, flat: bool) -> i32 {
 }
 
 fn cmd_test(archive: &Path, o: &Opts) -> i32 {
-    let info = match engine::open(archive, &read_ctx(o)) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
+    let Some(info) = open(archive, o) else { return 1 };
     let (job, _p) = job_for("Testing");
     match engine::test(&info, &job) {
         Ok(stats) => {
             if stats.warnings.is_empty() {
                 println!("No errors found during test operation.");
-            } else {
-                for w in &stats.warnings {
-                    println!("warning: {w}");
-                }
             }
-            0
+            finish(&stats)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -425,13 +470,7 @@ fn cmd_create(archive: &Path, files: &[PathBuf], o: &Opts, fresh: bool) -> i32 {
 /// `sz a` on an archive that exists: add the files to it (a file with the
 /// same name is replaced).
 fn cmd_add_to_existing(archive: &Path, files: &[PathBuf], o: &Opts) -> i32 {
-    let info = match engine::open(archive, &read_ctx(o)) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
+    let Some(info) = open(archive, o) else { return 1 };
     if !engine::can_modify(&info) {
         eprintln!(
             "error: {} archives cannot be modified (use c to create a new one)",
@@ -470,13 +509,7 @@ fn cmd_delete(archive: &Path, files: &[PathBuf], o: &Opts) -> i32 {
         eprintln!("error: no files given");
         return 1;
     }
-    let info = match engine::open(archive, &read_ctx(o)) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
+    let Some(info) = open(archive, o) else { return 1 };
     let names: Vec<String> = files
         .iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -499,13 +532,7 @@ fn cmd_rename(archive: &Path, files: &[PathBuf], o: &Opts) -> i32 {
         eprintln!("error: rn needs <old_name> <new_name>");
         return 1;
     }
-    let info = match engine::open(archive, &read_ctx(o)) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
+    let Some(info) = open(archive, o) else { return 1 };
     let from = files[0].to_string_lossy().replace('\\', "/");
     let to = files[1].to_string_lossy().replace('\\', "/");
     let (job, _p) = job_for("Renaming");

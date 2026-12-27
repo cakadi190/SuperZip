@@ -4,13 +4,16 @@
 //! names, POSIX permissions, symlinks and timestamps. Joliet is the
 //! fallback, then plain ISO 9660 names. Files bigger than 4 GiB span several
 //! directory records ("multi-extent") and are joined back together.
+//!
+//! Images that also (or only) have a UDF file system are read through `udf`.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::{save_stream, ArchiveInfo, ExtractPlan, Job, Result, SaveOutcome, Stats};
+use super::members::{Exact, Visit};
+use super::volreader::ReadSeek;
+use super::{ReadCtx, Result};
 use crate::model::Entry;
 use crate::SzError;
 
@@ -38,26 +41,29 @@ struct Volume {
     names: Names,
 }
 
+/// Extent position of a hole, which reads as zeros.
+pub(super) const SPARSE: u64 = 1 << 63;
+
 /// One listed file or folder plus where its bytes live.
-struct Node {
-    entry: Entry,
-    extents: Vec<(u64, u64)>,
-    symlink: bool,
+pub(super) struct Node {
+    pub entry: Entry,
+    /// Byte offset in the image (or [`SPARSE`]) and length.
+    pub extents: Vec<(u64, u64)>,
 }
 
-struct Iso {
-    file: File,
-    len: u64,
+pub(super) struct Iso {
+    file: Box<dyn ReadSeek>,
+    pub len: u64,
 }
 
 impl Iso {
     fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let mut file = super::open_source(path)?;
+        let len = file.seek(SeekFrom::End(0))?;
         Ok(Self { file, len })
     }
 
-    fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
+    pub(super) fn read_at(&mut self, offset: u64, len: u64) -> Result<Vec<u8>> {
         if offset.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(broken("data past the end of the image"));
         }
@@ -253,7 +259,7 @@ impl Iso {
 
             if let Some(p) = pending.as_mut() {
                 if p.entry.name == full && !is_dir {
-                    p.extents.push((d_lba, d_size));
+                    p.extents.push((d_lba * SECTOR, d_size));
                     p.entry.size += d_size;
                     p.entry.packed = p.entry.size;
                     if rec.flags & 0x80 == 0 {
@@ -285,8 +291,7 @@ impl Iso {
                 e.is_dir = false;
             }
             let node = Node {
-                extents: if e.is_dir || symlink { Vec::new() } else { vec![(d_lba, d_size)] },
-                symlink,
+                extents: if e.is_dir || symlink { Vec::new() } else { vec![(d_lba * SECTOR, d_size)] },
                 entry: {
                     if !is_dir && !symlink {
                         e.size = d_size;
@@ -533,37 +538,48 @@ fn joliet_name(raw: &[u8]) -> String {
 /// Walk the image with the best naming scheme. Rock Ridge names are bytes
 /// in whatever locale made the disc; when they are not UTF-8 and the disc
 /// also has Joliet, use Joliet's Unicode names instead.
-fn load(path: &Path) -> Result<(Iso, Vec<Node>)> {
-    let mut iso = Iso::open(path)?;
+fn load_iso9660(iso: &mut Iso) -> Result<(Vec<Node>, Names)> {
     let (vol, joliet) = iso.volumes()?;
     let (nodes, bad_names) = iso.walk(vol)?;
-    if bad_names {
-        if let Some(j) = joliet {
-            let (nodes, _) = iso.walk(j)?;
-            return Ok((iso, nodes));
-        }
+    match joliet.filter(|_| bad_names) {
+        Some(j) => Ok((iso.walk(j)?.0, Names::Joliet)),
+        None => Ok((nodes, vol.names)),
     }
-    Ok((iso, nodes))
 }
 
-pub fn list(path: &Path) -> Result<(Vec<Entry>, Option<String>, bool)> {
-    let (_, nodes) = load(path)?;
-    Ok((nodes.into_iter().map(|n| n.entry).collect(), None, false))
+/// Many images carry both file systems. Windows setup images leave ISO 9660
+/// nearly empty, so the fuller one wins; on a tie UDF has the better names,
+/// unless Rock Ridge is there too.
+fn load(iso: &mut Iso) -> Result<Vec<Node>> {
+    let udf = super::udf::walk(iso);
+    let plain = load_iso9660(iso);
+    match (udf, plain) {
+        (Ok(Some(u)), Ok((p, names))) => {
+            let rock_ridge = matches!(names, Names::RockRidge { .. });
+            let better = u.len() > p.len() || (u.len() == p.len() && !rock_ridge);
+            Ok(if better { u } else { p })
+        }
+        (Ok(Some(u)), Err(_)) => Ok(u),
+        (Err(e), Err(_)) => Err(e),
+        (_, plain) => plain.map(|(p, _)| p),
+    }
 }
 
 /// Reads a file's extents back to back.
 struct ExtentReader<'a> {
-    file: &'a mut File,
+    file: &'a mut dyn ReadSeek,
     extents: std::slice::Iter<'a, (u64, u64)>,
     left: u64,
+    sparse: bool,
 }
 
 impl<'a> ExtentReader<'a> {
-    fn new(file: &'a mut File, extents: &'a [(u64, u64)]) -> Self {
+    fn new(file: &'a mut dyn ReadSeek, extents: &'a [(u64, u64)]) -> Self {
         Self {
             file,
             extents: extents.iter(),
             left: 0,
+            sparse: false,
         }
     }
 }
@@ -571,113 +587,38 @@ impl<'a> ExtentReader<'a> {
 impl Read for ExtentReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         while self.left == 0 {
-            let Some(&(lba, len)) = self.extents.next() else {
+            let Some(&(at, len)) = self.extents.next() else {
                 return Ok(0);
             };
-            self.file.seek(SeekFrom::Start(lba * SECTOR))?;
+            self.sparse = at >= SPARSE;
+            if !self.sparse {
+                self.file.seek(SeekFrom::Start(at))?;
+            }
             self.left = len;
         }
         let want = buf.len().min(self.left as usize);
-        let n = self.file.read(&mut buf[..want])?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "the image is truncated",
-            ));
-        }
+        let n = if self.sparse {
+            buf[..want].fill(0);
+            want
+        } else {
+            self.file.read(&mut buf[..want])?
+        };
         self.left -= n as u64;
         Ok(n)
     }
 }
 
-fn by_name(nodes: &[Node]) -> HashMap<&str, &Node> {
-    nodes.iter().map(|n| (n.entry.name.as_str(), n)).collect()
-}
-
-pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stats> {
-    let (mut iso, nodes) = load(&info.path)?;
-    let index = by_name(&nodes);
-    let mut stats = Stats::default();
-    for entry in &info.entries {
-        job.check()?;
-        if !plan.selects(&entry.name) {
-            continue;
-        }
-        let Some(node) = index.get(entry.name.as_str()) else {
-            continue;
-        };
-        job.file_started(&entry.name, node.entry.size);
-        if node.symlink {
-            // Creating symlinks needs extra rights on Windows.
-            stats.skipped += 1;
-            continue;
-        }
-        let reader = ExtentReader::new(&mut iso.file, &node.extents);
-        let out = save_stream(
-            job,
-            &plan.dest,
-            &entry.name,
-            node.entry.is_dir,
-            node.entry.size,
-            node.entry.modified.map(|d| d.timestamp()),
-            plan.flat,
-            plan.overwrite,
-            reader,
-        )?;
-        match out {
-            SaveOutcome::Written(n) => {
-                if !node.entry.is_dir {
-                    stats.files += 1;
-                    stats.bytes += n;
-                }
-            }
-            SaveOutcome::Skipped => stats.skipped += 1,
+/// ISO has no checksums, but `Exact` notices when an image is cut short.
+pub(super) fn walk(path: &Path, _: &ReadCtx, visit: &mut Visit) -> Result<()> {
+    let mut iso = Iso::open(path)?;
+    for node in load(&mut iso)? {
+        let size = node.entry.size;
+        let data = ExtentReader::new(&mut *iso.file, &node.extents);
+        if !visit(node.entry, &mut Exact::new(data, size, None))? {
+            break;
         }
     }
-    Ok(stats)
-}
-
-/// ISO has no checksums: a test reads every file and checks it is all there.
-pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
-    let (mut iso, nodes) = load(&info.path)?;
-    let mut stats = Stats::default();
-    let mut buf = vec![0u8; 256 * 1024];
-    for node in nodes.iter().filter(|n| !n.entry.is_dir && !n.symlink) {
-        job.check()?;
-        job.file_started(&node.entry.name, node.entry.size);
-        let mut rd = ExtentReader::new(&mut iso.file, &node.extents);
-        let mut total = 0u64;
-        loop {
-            job.check()?;
-            let n = rd
-                .read(&mut buf)
-                .map_err(|e| SzError::Broken(format!("{}: {e}", node.entry.name)))?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            job.add_bytes(n as u64);
-        }
-        if total != node.entry.size {
-            return Err(SzError::Broken(format!("{}: the image is truncated", node.entry.name)));
-        }
-        stats.files += 1;
-        stats.bytes += total;
-        job.file_done();
-    }
-    Ok(stats)
-}
-
-pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
-    let (mut iso, nodes) = load(&info.path)?;
-    let node = by_name(&nodes)
-        .get(name)
-        .copied()
-        .filter(|n| !n.entry.is_dir && !n.symlink)
-        .ok_or_else(|| SzError::Format("Entry not found".into()))?;
-    let mut out = Vec::with_capacity(node.entry.size.min(1 << 30) as usize);
-    ExtentReader::new(&mut iso.file, &node.extents).read_to_end(&mut out)?;
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

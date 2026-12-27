@@ -51,11 +51,10 @@ pub fn classify(ext: &str) -> Kind {
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" => {
             Kind::Video
         }
-        "zip" | "zipx" | "7z" | "rar" | "tar" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst" | "gz"
-        | "bz2" | "xz" | "zst" | "lzh" | "lha" | "cab" | "iso" => Kind::Archive,
+        _ if crate::format::is_archive_extension(ext) => Kind::Archive,
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
         | "epub" => Kind::Document,
-        "exe" | "dll" | "sys" | "msi" | "bin" | "dat" | "db" | "sqlite" | "class" | "o" | "obj"
+        "exe" | "dll" | "sys" | "bin" | "dat" | "db" | "sqlite" | "class" | "o" | "obj"
         | "lib" | "so" | "dylib" | "pdb" | "woff" | "woff2" | "ttf" | "otf" => Kind::Binary,
         // Everything else: sniff the bytes and decide text vs binary.
         _ => Kind::Text,

@@ -1,179 +1,88 @@
-//! TAR and the tar family (tgz, tbz, txz, tzst).
+//! TAR and the tar family (tgz, tbz, txz, tzst and read-only ones).
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
+use super::members::{clean_name, local_time, Exact, Visit};
 use super::text::decode_name;
-use super::{
-    save_stream, ArchiveInfo, CreatePlan, ExtractPlan, InputFile, Job, ReadCtx, Result, SaveOutcome,
-    Stats,
-};
+use super::{ArchiveInfo, CreatePlan, InputFile, Job, ReadCtx, Result, Stats};
 use crate::format::Format;
 use crate::model::Entry;
 use crate::SzError;
 
+fn broken(e: io::Error) -> SzError {
+    SzError::Broken(format!("Cannot read the TAR directory: {e}"))
+}
+
 fn reader_for(path: &Path, format: Format) -> Result<Box<dyn Read>> {
-    let f = File::open(path)?;
-    let buf = BufReader::with_capacity(256 * 1024, f);
-    Ok(match format {
-        Format::Tgz => Box::new(flate2::read::MultiGzDecoder::new(buf)),
-        Format::Tbz2 => Box::new(bzip2::read::MultiBzDecoder::new(buf)),
-        Format::Txz => Box::new(xz2::read::XzDecoder::new(buf)),
-        Format::Tzst => {
-            let dec = zstd::stream::read::Decoder::new(buf)
-                .map_err(|e| SzError::Format(e.to_string()))?;
-            Box::new(dec)
-        }
-        _ => Box::new(buf),
-    })
+    let codec = format.codec().unwrap_or(super::codec::Codec::Plain);
+    Ok(codec.decoder(super::open_source(path)?)?)
 }
 
-/// Decode a tar path, tolerating legacy non UTF-8 bytes.
-fn entry_name(path: &std::path::Path, ctx: &ReadCtx) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if std::str::from_utf8(raw.as_bytes()).is_ok() {
-        raw
-    } else {
-        decode_name(raw.as_bytes(), false, ctx.encoding, ctx.auto_detect)
-    }
+/// Decode a member or link name, tolerating legacy non UTF-8 bytes.
+fn text(raw: &[u8], ctx: &ReadCtx) -> String {
+    decode_name(raw, false, ctx.encoding, ctx.auto_detect)
 }
 
-pub fn list(path: &Path, format: Format, ctx: &ReadCtx) -> Result<(Vec<Entry>, Option<String>, bool)> {
-    let reader = reader_for(path, format)?;
+/// The path as listed: a leading "./" is dropped, so "." itself is empty.
+fn entry_name<R: Read>(e: &tar::Entry<R>, ctx: &ReadCtx) -> String {
+    clean_name(&text(&e.path_bytes(), ctx))
+}
+
+fn link_name<R: Read>(e: &tar::Entry<R>, ctx: &ReadCtx) -> String {
+    e.link_name_bytes().map(|n| text(&n, ctx)).unwrap_or_default()
+}
+
+/// Visit the members of a TAR stream, listed under `prefix`. `true` when the
+/// visitor stopped early.
+pub(super) fn walk_stream<R: Read>(
+    reader: R,
+    prefix: &str,
+    method: &str,
+    ctx: &ReadCtx,
+    visit: &mut Visit,
+) -> Result<bool> {
     let mut archive = tar::Archive::new(reader);
-    let mut entries = Vec::new();
-    let iter = archive
-        .entries()
-        .map_err(|e| SzError::Broken(format!("Cannot read the TAR directory: {e}")))?;
-    for (i, e) in iter.enumerate() {
-        let e = match e {
-            Ok(e) => e,
-            Err(err) => {
-                return Err(SzError::Broken(format!("TAR entry {i}: {err}")));
-            }
-        };
-        let header = e.header();
-        let name = entry_name(&e.path().unwrap_or_default(), ctx);
-        if name.is_empty() {
+    for e in archive.entries().map_err(broken)? {
+        let mut e = e.map_err(broken)?;
+        let kind = e.header().entry_type();
+        // Before POSIX there was no type for folders, just the slash.
+        let old_dir = kind.is_file() && e.path_bytes().ends_with(b"/");
+        let name = entry_name(&e, ctx);
+        if name.is_empty() || kind.is_pax_global_extensions() {
             continue;
         }
-        let mut entry = Entry::new(i, name);
-        let ft = header.entry_type();
-        entry.is_dir = ft.is_dir();
-        entry.size = header.size().unwrap_or(0);
-        entry.packed = entry.size;
-        entry.method = "Store".into();
-        if let Ok(m) = header.mtime() {
-            entry.modified = chrono::DateTime::from_timestamp(m as i64, 0)
-                .map(|d| d.with_timezone(&chrono::Local));
-        }
-        entry.attributes = Some(header.mode().unwrap_or(0o644));
-        if ft.is_symlink() {
-            if let Some(target) = e.link_name().ok().flatten() {
-                entry.extra.push(format!("-> {}", target.to_string_lossy()));
-            }
-        }
+        let mut entry = Entry::new(0, format!("{prefix}{name}"));
+        entry.is_dir = kind.is_dir() || old_dir;
+        entry.method = method.into();
+        entry.modified = e.header().mtime().ok().and_then(|t| local_time(t as i64));
+        entry.attributes = Some(e.header().mode().unwrap_or(0o644));
         entry.host_os = Some("Unix".into());
-        entries.push(entry);
+        let mut size = 0;
+        if kind.is_symlink() {
+            entry.extra.push(format!("-> {}", link_name(&e, ctx)));
+        } else if kind.is_hard_link() {
+            entry.extra.push(format!("= {prefix}{}", clean_name(&link_name(&e, ctx))));
+        } else if !entry.is_dir {
+            size = e.size();
+            entry.size = size;
+            entry.packed = size;
+        }
+        // The tar crate takes the end of a cut-off file for the end of the
+        // entry; `Exact` notices.
+        if !visit(entry, &mut Exact::new(&mut e, size, None))? {
+            return Ok(true);
+        }
     }
-    Ok((entries, None, false))
+    // Read to the end, so the compressor can verify its checksum.
+    io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(broken)?;
+    Ok(false)
 }
 
-pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stats> {
-    let reader = reader_for(&info.path, info.format)?;
-    let mut archive = tar::Archive::new(reader);
-    let mut stats = Stats::default();
-    let iter = archive
-        .entries()
-        .map_err(|e| SzError::Broken(format!("Cannot read the TAR directory: {e}")))?;
-    for e in iter {
-        let mut e = match e {
-            Ok(e) => e,
-            Err(err) => {
-                stats.warnings.push(format!("{err}"));
-                break;
-            }
-        };
-        job.check()?;
-        let name = entry_name(&e.path().unwrap_or_default(), &info.ctx);
-        if name.is_empty() || !plan.selects(&name) {
-            continue;
-        }
-        let header = e.header();
-        let is_dir = header.entry_type().is_dir();
-        let size = header.size().unwrap_or(0);
-        let mtime = header.mtime().ok().map(|m| m as i64);
-        job.file_started(&name, size);
-        if header.entry_type().is_symlink() {
-            // Creating symlinks requires privileges on Windows; store a note instead.
-            stats.skipped += 1;
-            continue;
-        }
-        let out = save_stream(
-            job,
-            &plan.dest,
-            &name,
-            is_dir,
-            size,
-            mtime,
-            plan.flat,
-            plan.overwrite,
-            &mut e,
-        )?;
-        match out {
-            SaveOutcome::Written(n) => {
-                stats.files += 1;
-                stats.bytes += n;
-            }
-            SaveOutcome::Skipped => stats.skipped += 1,
-        }
-    }
-    Ok(stats)
-}
-
-pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
-    let reader = reader_for(&info.path, info.format)?;
-    let mut archive = tar::Archive::new(reader);
-    let mut stats = Stats::default();
-    let iter = archive.entries().map_err(|e| SzError::Broken(e.to_string()))?;
-    for e in iter {
-        job.check()?;
-        let mut e = e.map_err(|err| SzError::Broken(err.to_string()))?;
-        let name = e.path().unwrap_or_default().to_string_lossy().to_string();
-        job.file_started(&name, 0);
-        let mut buf = vec![0u8; 128 * 1024];
-        loop {
-            job.check()?;
-            match e.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    stats.bytes += n as u64;
-                    job.add_bytes(n as u64);
-                }
-                Err(err) => return Err(SzError::Broken(format!("{name}: {err}"))),
-            }
-        }
-        stats.files += 1;
-        job.file_done();
-    }
-    Ok(stats)
-}
-
-pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
-    let reader = reader_for(&info.path, info.format)?;
-    let mut archive = tar::Archive::new(reader);
-    let iter = archive.entries().map_err(|e| SzError::Broken(e.to_string()))?;
-    for e in iter {
-        let mut e = e.map_err(|err| SzError::Broken(err.to_string()))?;
-        let n = entry_name(&e.path().unwrap_or_default(), &info.ctx);
-        if n == name {
-            let mut out = Vec::new();
-            e.read_to_end(&mut out)?;
-            return Ok(out);
-        }
-    }
-    Err(SzError::Format("Entry not found".into()))
+pub(super) fn walk(path: &Path, format: Format, ctx: &ReadCtx, visit: &mut Visit) -> Result<()> {
+    let method = format.codec().map_or("", |c| c.label());
+    walk_stream(reader_for(path, format)?, "", method, ctx, visit).map(|_| ())
 }
 
 fn gz_level(level: u8) -> u32 {
@@ -376,12 +285,15 @@ pub fn rebuild(
         for (i, e) in iter.enumerate() {
             job.check()?;
             let mut e = e.map_err(|err| SzError::Broken(format!("TAR entry {i}: {err}")))?;
-            let name = entry_name(&e.path().unwrap_or_default(), &info.ctx);
-            if name.is_empty() {
-                continue;
-            }
+            let name = entry_name(&e, &info.ctx);
             let Some(new_name) = keep(&name) else {
                 continue;
+            };
+            // Entries that keep their name keep its exact spelling ("./a").
+            let new_name = if new_name == name {
+                text(&e.path_bytes(), &info.ctx)
+            } else {
+                new_name
             };
             job.file_started(&name, e.size());
             let mut header = e.header().clone();
@@ -391,17 +303,14 @@ pub fn rebuild(
             let kind = header.entry_type();
             let fail = |err: std::io::Error| SzError::Format(format!("Cannot write {new_name}: {err}"));
             if kind.is_symlink() || kind.is_hard_link() {
-                let target = e
-                    .link_name()
-                    .ok()
-                    .flatten()
-                    .map(|t| t.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
+                let target = link_name(&e, &info.ctx);
                 // A hard link names another entry: follow that entry's rename.
-                let target = if kind.is_hard_link() {
-                    keep(&target).unwrap_or(target)
-                } else {
-                    target
+                let target = match clean_name(&target) {
+                    old if kind.is_hard_link() => match keep(&old) {
+                        Some(new) if new != old => new,
+                        _ => target,
+                    },
+                    _ => target,
                 };
                 builder.append_link(&mut header, &new_name, &target).map_err(fail)?;
             } else {

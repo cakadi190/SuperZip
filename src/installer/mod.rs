@@ -34,7 +34,8 @@ pub const UNINSTALLER: &str = "uninstall.exe";
 /// Types SuperZip becomes the default for.
 pub const OWNED_EXTS: &[&str] = &[
     ".zip", ".zipx", ".7z", ".rar", ".tar", ".tgz", ".gz", ".tbz", ".tbz2", ".bz2", ".xz", ".txz", ".zst",
-    ".tzst", ".lzh", ".lha", ".cab", ".alz", ".egg", ".zpaq", ".001",
+    ".tzst", ".lzh", ".lha", ".cab", ".alz", ".egg", ".zpaq", ".arj", ".cpio", ".lzma", ".lz", ".tlz", ".lz4",
+    ".z", ".taz", ".deb", ".rpm", ".001",
 ];
 /// Types that only get "Open with" and the context menu; double-click keeps
 /// its Windows behaviour (mounting a disc image).

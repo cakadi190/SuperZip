@@ -6,15 +6,17 @@ use std::path::Path;
 
 use sevenz_rust2::encoder_options::{EncoderOptions, Lzma2Options};
 use sevenz_rust2::{
-    ArchiveEntry as SevenEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
-    Password,
+    Archive, ArchiveEntry as SevenEntry, ArchiveReader, ArchiveWriter, BlockDecoder,
+    EncoderConfiguration, EncoderMethod, Error as SevenError, Password,
 };
 
+use super::members::Exact;
 use super::{
-    read_seek, save_stream, ArchiveInfo, CreatePlan, ExtractPlan, InputFile, Job, Method, ReadCtx,
+    read_seek, save_stream, settle, ArchiveInfo, CreatePlan, ExtractPlan, InputFile, Job, Method, ReadCtx,
     Result, SaveOutcome, Stats,
 };
 use crate::model::Entry;
+use crate::error::NEED_PASSWORD;
 use crate::SzError;
 
 fn nt_to_local(nt: sevenz_rust2::NtTime) -> Option<chrono::DateTime<chrono::Local>> {
@@ -63,59 +65,49 @@ fn method_label(id: &[u8]) -> String {
     }
 }
 
-pub fn list(
-    path: &Path,
-    volumes: &[std::path::PathBuf],
-    ctx: &ReadCtx,
-) -> Result<(Vec<Entry>, Option<String>, bool)> {
-    let pwd = match ctx.password.as_deref() {
+type Source = Box<dyn super::volreader::ReadSeek>;
+
+fn load(path: &Path, password: Option<&str>) -> Result<(Archive, Source, Password)> {
+    let pwd = match password {
         Some(p) if !p.is_empty() => Password::new(p),
         _ => Password::empty(),
     };
-    // Split volumes must be read as one concatenated stream.
-    let archive = if volumes.len() > 1 {
-        let mut reader = read_seek(path, volumes)?;
-        match sevenz_rust2::Archive::read(&mut reader, &pwd) {
-            Ok(a) => a,
-            Err(sevenz_rust2::Error::PasswordRequired) => {
-                return Err(SzError::Format("Password is needed".into()))
-            }
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        match sevenz_rust2::Archive::open_with_password(path, &pwd) {
-            Ok(a) => a,
-            Err(sevenz_rust2::Error::PasswordRequired) => {
-                return Err(SzError::Format("Password is needed".into()))
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let mut source = super::open_source(path)?;
+    match Archive::read(&mut source, &pwd) {
+        Ok(archive) => Ok((archive, source, pwd)),
+        Err(e @ SevenError::BadSignature(_)) => Err(e.into()),
+        // Encrypted names decode to garbage under a wrong password.
+        Err(_) if !pwd.is_empty() => Err(SzError::Password),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn list(path: &Path, ctx: &ReadCtx) -> Result<(Vec<Entry>, Option<String>, bool)> {
+    let (archive, ..) = load(path, ctx.password.as_deref())?;
+    let packs = archive.stream_map.block_first_pack_stream_index();
+    let block_label: Vec<String> = archive.blocks.iter().map(block_method).collect();
 
     let mut entries = Vec::with_capacity(archive.files.len());
+    let mut last_block = None;
     for (i, f) in archive.files.iter().enumerate() {
         let mut e = Entry::new(i, f.name.replace('\\', "/"));
         e.is_dir = f.is_directory;
         e.size = f.size;
-        e.packed = 0;
         e.modified = nt_to_local(f.last_modified_date).filter(|_| f.has_last_modified_date);
         if f.has_crc {
             e.crc = Some(f.crc as u32);
         }
-        e.encrypted = archive.is_file_encrypted(i);
-        e.enc_method = if e.encrypted {
-            Some("AES-256".into())
-        } else {
-            None
-        };
-        // Per-file compression method from the block table, when derivable.
-        e.method = block_method(&archive, i).unwrap_or_else(|| {
-            if archive.is_solid {
-                "LZMA2 (solid)".into()
-            } else {
-                "LZMA2".into()
+        if let Some(b) = archive.stream_map.file_block_index[i].filter(|_| f.has_stream) {
+            e.encrypted = archive.is_file_encrypted(i);
+            e.enc_method = e.encrypted.then(|| "AES-256".into());
+            e.method = block_label[b].clone();
+            // Files packed together have one packed size; the first shows it.
+            if last_block != Some(b) {
+                last_block = Some(b);
+                let end = packs.get(b + 1).copied().unwrap_or(archive.pack_sizes().len());
+                e.packed = archive.pack_sizes().get(packs[b]..end).map_or(0, |s| s.iter().sum());
             }
-        });
+        }
         if f.has_windows_attributes {
             e.attributes = Some(f.windows_attributes);
         }
@@ -124,143 +116,185 @@ pub fn list(
     Ok((entries, None, archive.is_solid))
 }
 
-fn block_method(archive: &sevenz_rust2::Archive, _file: usize) -> Option<String> {
-    archive
-        .blocks
-        .first()
-        .and_then(|b| b.coders.first())
+/// "LZMA2", or "BCJ + LZMA2" with a filter in front.
+fn block_method(block: &sevenz_rust2::Block) -> String {
+    let names: Vec<String> = block
+        .coders
+        .iter()
         .map(|c| method_label(c.encoder_method_id()))
+        .filter(|m| m != "AES-256")
+        .collect();
+    names.join(" + ")
+}
+
+enum Item<'a> {
+    File(&'a SevenEntry, &'a str, &'a mut dyn Read),
+    /// A wanted file that cannot be unpacked, and why.
+    Lost(String),
+}
+
+/// Visit the wanted files, unpacking only the blocks they are in. Damage
+/// costs the files it affects, not the rest of the archive.
+fn walk(
+    path: &Path,
+    password: Option<&str>,
+    wanted: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(Item) -> Result<()>,
+) -> Result<()> {
+    let (mut archive, mut source, pwd) = load(path, password)?;
+    // The crate gives up on a whole block after one bad checksum, so the
+    // checksums are verified here instead.
+    let crcs: Vec<Option<u32>> = archive
+        .files
+        .iter_mut()
+        .map(|f| std::mem::take(&mut f.has_crc).then_some(f.crc as u32))
+        .collect();
+    let names: Vec<String> = archive.files.iter().map(|f| f.name.replace('\\', "/")).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let mut password_ok = false;
+
+    for b in 0..archive.blocks.len() {
+        let first = archive.stream_map.block_first_file_index[b];
+        let encrypted = archive.is_file_encrypted(first);
+        let decoder = BlockDecoder::new(threads, b, &archive, &pwd, &mut source);
+        let Some(last) = (first..first + decoder.entry_count()).rev().find(|&i| wanted(&names[i])) else {
+            continue;
+        };
+        let (mut next, mut done) = (first, first);
+        let mut fatal: Option<SzError> = None;
+        let result = decoder.for_each_entries(&mut |file, reader| {
+            let i = next;
+            next += 1;
+            if !wanted(&names[i]) {
+                return Ok(true);
+            }
+            let size = if file.has_stream { file.size } else { 0 };
+            let mut data = Exact::new(reader, size, crcs[i].filter(|_| file.has_stream));
+            let r = match visit(Item::File(file, &names[i], &mut data)) {
+                Err(SzError::Broken(_)) if encrypted && !password_ok => Err(SzError::Password),
+                Err(SzError::Broken(m)) => visit(Item::Lost(m)),
+                r => {
+                    password_ok |= encrypted && file.has_stream && r.is_ok();
+                    r
+                }
+            };
+            done = i + 1;
+            match r {
+                Ok(()) => Ok(i < last),
+                Err(e) => {
+                    fatal = Some(e);
+                    Ok(false)
+                }
+            }
+        });
+        if let Some(e) = fatal {
+            return Err(e);
+        }
+        if let Err(e) = result {
+            let reason = match SzError::from(e) {
+                SzError::Password => return Err(SzError::Password),
+                SzError::Format(m) if m == NEED_PASSWORD => return Err(SzError::Format(m)),
+                SzError::Unsupported(m) => format!("not supported: {m}"),
+                _ if encrypted && !password_ok => return Err(SzError::Password),
+                _ => "the data in front of it is damaged".to_string(),
+            };
+            for i in (done..=last).filter(|&i| wanted(&names[i])) {
+                visit(Item::Lost(format!("{}: {reason}", names[i])))?;
+            }
+        }
+    }
+    // Folders and empty files have no data.
+    for (i, file) in archive.files.iter().enumerate() {
+        if archive.stream_map.file_block_index[i].is_none() && wanted(&names[i]) {
+            visit(Item::File(file, &names[i], &mut std::io::empty()))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stats> {
-    let pwd = match plan.password.clone().or_else(|| info.ctx.password.clone()) {
-        Some(p) if !p.is_empty() => Password::new(&p),
-        _ => Password::empty(),
-    };
-    if info.volumes.len() > 1 {
-        let reader = read_seek(&info.path, &info.volumes)?;
-        let mut ar = ArchiveReader::new(reader, pwd)?;
-        return extract_with(&mut ar, info, plan, job);
-    }
-    let mut ar = match ArchiveReader::open(&info.path, pwd) {
-        Ok(r) => r,
-        Err(sevenz_rust2::Error::PasswordRequired) => return Err(SzError::Password),
-        Err(e) => return Err(e.into()),
-    };
-    extract_with(&mut ar, info, plan, job)
-}
-
-fn extract_with<R: Read + Seek>(
-    ar: &mut ArchiveReader<R>,
-    info: &ArchiveInfo,
-    plan: &ExtractPlan,
-    job: &Job,
-) -> Result<Stats> {
+    let password = plan.password.as_deref().or(info.ctx.password.as_deref());
     let mut stats = Stats::default();
-    let mut err: Option<SzError> = None;
-    ar.for_each_entries(|entry, reader| {
-        if job.check().is_err() {
-            err = Some(SzError::Cancelled);
-            return Ok(false);
-        }
-        let name = entry.name.replace('\\', "/");
-        if !plan.selects(&name) {
-            return Ok(true);
-        }
-        job.file_started(&name, entry.size);
-        let mtime = if entry.has_last_modified_date {
-            nt_to_local(entry.last_modified_date).map(|d| d.timestamp())
-        } else {
-            None
+    walk(&info.path, password, &|n| plan.selects(n), &mut |item| {
+        job.check()?;
+        let (file, name, reader) = match item {
+            Item::File(file, name, reader) => (file, name, reader),
+            Item::Lost(m) => {
+                stats.warnings.push(m);
+                return Ok(());
+            }
         };
-        let res = save_stream(
+        job.file_started(name, file.size);
+        let mtime = nt_to_local(file.last_modified_date)
+            .filter(|_| file.has_last_modified_date)
+            .map(|d| d.timestamp());
+        match save_stream(
             job,
             &plan.dest,
-            &name,
-            entry.is_directory,
-            entry.size,
+            name,
+            file.is_directory,
+            file.size,
             mtime,
             plan.flat,
             plan.overwrite,
             reader,
-        );
-        match res {
-            Ok(SaveOutcome::Written(n)) => {
+        )? {
+            SaveOutcome::Written(n) => {
                 stats.files += 1;
                 stats.bytes += n;
             }
-            Ok(SaveOutcome::Skipped) => stats.skipped += 1,
-            Err(e) => {
-                err = Some(e);
-                return Ok(false);
-            }
+            SaveOutcome::Skipped => stats.skipped += 1,
         }
-        Ok(true)
+        Ok(())
     })?;
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let _ = info;
-    Ok(stats)
+    settle(stats)
 }
 
 pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
-    let pwd = match info.ctx.password.as_deref() {
-        Some(p) if !p.is_empty() => Password::new(p),
-        _ => Password::empty(),
-    };
-    if info.volumes.len() > 1 {
-        let reader = read_seek(&info.path, &info.volumes)?;
-        let mut ar = ArchiveReader::new(reader, pwd)?;
-        return test_with(&mut ar, job);
-    }
-    let mut ar = match ArchiveReader::open(&info.path, pwd) {
-        Ok(r) => r,
-        Err(sevenz_rust2::Error::PasswordRequired) => return Err(SzError::Password),
-        Err(e) => return Err(e.into()),
-    };
-    test_with(&mut ar, job)
-}
-
-fn test_with<R: Read + Seek>(ar: &mut ArchiveReader<R>, job: &Job) -> Result<Stats> {
     let mut stats = Stats::default();
-    ar.for_each_entries(|entry, reader| {
-        if job.check().is_err() {
-            return Ok(false);
-        }
-        job.file_started(&entry.name, entry.size);
-        let mut buf = vec![0u8; 128 * 1024];
-        let mut total = 0u64;
+    let mut buf = vec![0u8; 128 * 1024];
+    walk(&info.path, info.ctx.password.as_deref(), &|_| true, &mut |item| {
+        job.check()?;
+        let (file, name, reader) = match item {
+            Item::File(file, name, reader) => (file, name, reader),
+            Item::Lost(m) => {
+                stats.warnings.push(m);
+                return Ok(());
+            }
+        };
+        job.file_started(name, file.size);
         loop {
+            job.check()?;
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    total += n as u64;
+                    stats.bytes += n as u64;
                     job.add_bytes(n as u64);
                 }
-                Err(e) => return Err(sevenz_rust2::Error::Io(e, std::borrow::Cow::Borrowed(""))),
+                Err(e) => return Err(SzError::Broken(format!("{name}: {e}"))),
             }
         }
         stats.files += 1;
-        stats.bytes += total;
         job.file_done();
-        Ok(true)
+        Ok(())
     })?;
-    Ok(stats)
+    settle(stats)
 }
 
 pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
-    let pwd = match info.ctx.password.as_deref() {
-        Some(p) if !p.is_empty() => Password::new(p),
-        _ => Password::empty(),
-    };
-    if info.volumes.len() > 1 {
-        let reader = read_seek(&info.path, &info.volumes)?;
-        let mut ar = ArchiveReader::new(reader, pwd)?;
-        return Ok(ar.read_file(name)?);
-    }
-    let mut ar = ArchiveReader::open(&info.path, pwd)?;
-    Ok(ar.read_file(name)?)
+    let mut out = None;
+    walk(&info.path, info.ctx.password.as_deref(), &|n| n == name, &mut |item| match item {
+        Item::File(file, _, reader) => {
+            let mut data = Vec::with_capacity(file.size.min(64 * 1024 * 1024) as usize);
+            reader
+                .read_to_end(&mut data)
+                .map_err(|e| SzError::Broken(format!("{name}: {e}")))?;
+            out = Some(data);
+            Ok(())
+        }
+        Item::Lost(m) => Err(SzError::Broken(m)),
+    })?;
+    out.ok_or_else(|| SzError::Format("Entry not found".into()))
 }
 
 /// The coder for `plan.method` at `plan.level` (level 0 always stores).

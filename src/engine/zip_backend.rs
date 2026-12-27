@@ -1,7 +1,7 @@
 //! ZIP / ZIPX: list, extract, test, create, modify, SFX.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Cursor, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use zip::write::SimpleFileOptions;
@@ -9,11 +9,12 @@ use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use super::text::decode_name;
 use super::{
-    read_seek, save_stream, ArchiveInfo, CreatePlan, EncKind, ExtractPlan, InputFile, Job,
+    save_stream, settle, ArchiveInfo, CreatePlan, EncKind, ExtractPlan, InputFile, Job,
     ReadCtx, Result, SaveOutcome, Stats,
 };
 use crate::format::Format;
 use crate::model::Entry;
+use crate::error::NEED_PASSWORD;
 use crate::SzError;
 
 /// Sub-reader over a byte range of a file, used for self extracting archives.
@@ -65,68 +66,32 @@ impl Seek for SubFile {
     }
 }
 
-/// Find an appended ZIP or 7z payload inside a self extracting executable.
-pub fn appended_payload(path: &Path) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let size = meta.len();
-    if size < 64 {
-        return None;
-    }
-    let mut f = File::open(path).ok()?;
-    // ZIP: scan the tail for the end of central directory record.
-    let tail_len = size.min(66 * 1024);
+/// Find a ZIP appended to a program, or among its last resources: its
+/// position and length.
+pub(super) fn zip_payload(f: &mut File, size: u64) -> Option<(u64, u64)> {
+    // Icons and a digital signature may follow the ZIP.
+    let tail_len = size.min(4 * 1024 * 1024);
+    let tail_at = size - tail_len;
     let mut tail = vec![0u8; tail_len as usize];
-    f.seek(io::SeekFrom::Start(size - tail_len)).ok()?;
+    f.seek(io::SeekFrom::Start(tail_at)).ok()?;
     f.read_exact(&mut tail).ok()?;
-    if let Some(pos) = rfind(&tail, b"PK\x05\x06") {
-        let eocd_file_pos = size - tail_len + pos as u64;
-        let mut cur = Cursor::new(&tail[pos + 4..]);
-        let mut buf4 = [0u8; 4];
-        if cur.read_exact(&mut buf4).is_ok() {
-            // disk number(2) + cd disk(2)
-            let mut buf2 = [0u8; 2];
-            let _ = cur.read_exact(&mut buf2);
-            let _ = cur.read_exact(&mut buf2);
-            let mut buf8 = [0u8; 8];
-            let (cd_size, cd_off) = if cur.read_exact(&mut buf4).is_ok() {
-                let mut cds = [0u8; 4];
-                let _ = cur.read_exact(&mut cds);
-                let mut cdo = [0u8; 4];
-                let _ = cur.read_exact(&mut cdo);
-                (
-                    u32::from_le_bytes(cds) as u64,
-                    u32::from_le_bytes(cdo) as u64,
-                )
-            } else {
-                (0, 0)
-            };
-            let _ = &mut buf8;
-            let payload_start = eocd_file_pos.saturating_sub(cd_size + cd_off);
-            if payload_start > 0 && payload_start < size {
-                return Some((payload_start, size - payload_start));
-            }
+    memchr::memmem::rfind_iter(&tail, b"PK\x05\x06").find_map(|pos| {
+        let rec = tail.get(pos..pos + 22)?;
+        let le = |o: usize| u64::from(u32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]));
+        let (dir_size, dir_offset) = (le(12), le(16));
+        let at = tail_at + pos as u64;
+        let dir = at.checked_sub(dir_size)?;
+        let mut sig = [0u8; 4];
+        f.seek(io::SeekFrom::Start(dir)).ok()?;
+        f.read_exact(&mut sig).ok()?;
+        if &sig != b"PK\x01\x02" {
+            return None;
         }
-    }
-    // 7z: signature anywhere in the first 2 MiB of the executable body.
-    let scan = size.min(2 * 1024 * 1024);
-    let mut head = vec![0u8; scan as usize];
-    f.seek(io::SeekFrom::Start(0)).ok()?;
-    let n = f.read(&mut head).ok()?;
-    if let Some(pos) = find(&head[..n], b"7z\xbc\xaf\x27\x1c") {
-        let start = pos as u64;
-        if start > 0 {
-            return Some((start, size - start));
-        }
-    }
-    None
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).rposition(|w| w == needle)
+        // Offsets count from the start of the ZIP, or of the whole program.
+        let start = dir.checked_sub(dir_offset)?;
+        let comment = u64::from(u16::from_le_bytes([rec[20], rec[21]]));
+        Some((start, (at + 22 + comment).min(size) - start))
+    })
 }
 
 /// Open the ZIP reader for a path that may be split or self extracting.
@@ -134,17 +99,10 @@ fn open_zip(
     path: &Path,
     volumes: &[PathBuf],
 ) -> Result<ZipArchive<Box<dyn super::volreader::ReadSeek>>> {
-    if path.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("exe")) == Some(true)
-    {
-        if let Some((off, len)) = appended_payload(path) {
-            let sub = SubFile::open(path, off, len).map_err(SzError::Io)?;
-            return Ok(ZipArchive::new(Box::new(sub) as Box<dyn super::volreader::ReadSeek>)?);
-        }
-    }
     let reader = if super::zipspan::is_zip_set(volumes) {
         super::zipspan::reader(volumes).map_err(SzError::Io)?
     } else {
-        read_seek(path, volumes)?
+        super::open_source(path)?
     };
     Ok(ZipArchive::new(reader)?)
 }
@@ -239,149 +197,142 @@ pub fn method_name(m: CompressionMethod) -> String {
     .to_string()
 }
 
+/// Opens entries and tells a wrong password from damage: ZipCrypto checks
+/// a password with one byte, so one in 256 wrong ones only fails later.
+struct Unlock<'a> {
+    archive: ZipArchive<Box<dyn super::volreader::ReadSeek>>,
+    password: Option<&'a str>,
+    password_ok: bool,
+}
+
+impl<'a> Unlock<'a> {
+    fn new(info: &ArchiveInfo, password: Option<&'a str>) -> Result<Self> {
+        Ok(Self {
+            archive: open_zip(&info.path, &info.volumes)?,
+            password: password.filter(|p| !p.is_empty()),
+            password_ok: false,
+        })
+    }
+
+    /// Run `use_data` on an entry. `Ok(Err(note))` when just this one is
+    /// unreadable.
+    fn with_entry<T>(
+        &mut self,
+        e: &Entry,
+        use_data: impl FnOnce(&mut dyn Read) -> Result<T>,
+    ) -> Result<std::result::Result<T, String>> {
+        let opened = match self.password {
+            Some(p) if e.encrypted => self.archive.by_index_decrypt(e.index, p.as_bytes()),
+            None if e.encrypted => return Err(SzError::Format(NEED_PASSWORD.into())),
+            _ => self.archive.by_index(e.index),
+        };
+        let r = match opened {
+            Ok(mut f) => use_data(&mut f),
+            Err(zip::result::ZipError::Io(io)) => Err(SzError::Broken(format!("{}: {io}", e.name))),
+            Err(other) => Err(match SzError::from(other) {
+                SzError::Broken(m) => SzError::Broken(format!("{}: {m}", e.name)),
+                SzError::Unsupported(m) | SzError::Format(m) => {
+                    SzError::Unsupported(format!("{}: {m}", e.name))
+                }
+                e => e,
+            }),
+        };
+        match r {
+            Ok(v) => {
+                self.password_ok |= e.encrypted;
+                Ok(Ok(v))
+            }
+            Err(SzError::Broken(_)) if e.encrypted && !self.password_ok => Err(SzError::Password),
+            // Some entries may have been added with another password.
+            Err(SzError::Password) if self.password_ok => {
+                Ok(Err(format!("{}: it has a different password", e.name)))
+            }
+            Err(SzError::Broken(m) | SzError::Unsupported(m)) => Ok(Err(m)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stats> {
-    let mut archive = open_zip(&info.path, &info.volumes)?;
+    let password = plan.password.as_deref().or(info.ctx.password.as_deref());
+    let mut zip = Unlock::new(info, password)?;
     let mut stats = Stats::default();
-    let pwd = plan.password.clone().or_else(|| info.ctx.password.clone());
-    let mut need_password = false;
-    let mut wrong_password = false;
-
-    let indices: Vec<usize> = info
-        .entries
-        .iter()
-        .filter(|e| plan.selects(&e.name))
-        .map(|e| e.index)
-        .collect();
-
-    for i in indices {
+    let selected = plan.selected_entries(info);
+    if zip.password.is_none() && selected.iter().any(|e| e.encrypted) {
+        return Err(SzError::Format(NEED_PASSWORD.into()));
+    }
+    for e in selected {
         job.check()?;
-        let meta = &info.entries.iter().find(|e| e.index == i).cloned();
-        let Some(meta) = meta else { continue };
-        if meta.is_dir {
-            let _ = save_stream(
-                job,
-                &plan.dest,
-                &meta.name,
-                true,
-                0,
-                None,
-                plan.flat,
-                plan.overwrite,
-                io::empty(),
-            );
+        if e.is_dir {
+            super::save_dir(job, &plan.dest, &e.name, plan.flat);
             continue;
         }
-        job.file_started(&meta.name, meta.size);
-        let opened = if meta.encrypted {
-            match pwd.as_deref() {
-                Some(p) if !p.is_empty() => archive.by_index_decrypt(i, p.as_bytes()),
-                _ => {
-                    need_password = true;
-                    continue;
-                }
-            }
-        } else {
-            archive.by_index(i)
-        };
-        let f = match opened {
-            Ok(f) => f,
-            Err(zip::result::ZipError::InvalidPassword) => {
-                wrong_password = true;
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let out = save_stream(
-            job,
-            &plan.dest,
-            &meta.name,
-            false,
-            meta.size,
-            meta.modified.map(|d| d.timestamp()),
-            plan.flat,
-            plan.overwrite,
-            f,
-        )?;
+        job.file_started(&e.name, e.size);
+        let mtime = e.modified.map(|d| d.timestamp());
+        let out = zip.with_entry(e, |f| {
+            save_stream(job, &plan.dest, &e.name, false, e.size, mtime, plan.flat, plan.overwrite, f)
+        })?;
         match out {
-            SaveOutcome::Written(n) => {
+            Ok(SaveOutcome::Written(n)) => {
                 stats.files += 1;
                 stats.bytes += n;
             }
-            SaveOutcome::Skipped => stats.skipped += 1,
+            Ok(SaveOutcome::Skipped) => stats.skipped += 1,
+            Err(note) => stats.warnings.push(note),
         }
     }
-
-    if wrong_password {
-        return Err(SzError::Password);
-    }
-    if need_password && stats.files == 0 {
-        return Err(SzError::Format("Password is needed".into()));
-    }
-    Ok(stats)
+    settle(stats)
 }
 
 pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
-    let mut archive = open_zip(&info.path, &info.volumes)?;
+    let mut zip = Unlock::new(info, info.ctx.password.as_deref())?;
     let mut stats = Stats::default();
-    let pwd = info.ctx.password.clone();
-    for i in 0..info.entries.len() {
+    let mut buf = vec![0u8; 128 * 1024];
+    for e in &info.entries {
         job.check()?;
-        let meta = &info.entries[i];
-        job.file_started(&meta.name, meta.size);
-        let opened = if meta.encrypted {
-            match pwd.as_deref() {
-                Some(p) if !p.is_empty() => archive.by_index_decrypt(meta.index, p.as_bytes()),
-                _ => return Err(SzError::Format("Password is needed".into())),
-            }
-        } else {
-            archive.by_index(meta.index)
-        };
-        let mut f = opened?;
-        let mut buf = vec![0u8; 128 * 1024];
-        let mut total = 0u64;
-        loop {
-            job.check()?;
-            match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total += n as u64;
-                    job.add_bytes(n as u64);
-                }
-                Err(e) => {
-                    return Err(SzError::Broken(format!("{}: {e}", meta.name)));
+        job.file_started(&e.name, e.size);
+        let out = zip.with_entry(e, |f| {
+            let mut total = 0u64;
+            loop {
+                job.check()?;
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n as u64;
+                        job.add_bytes(n as u64);
+                    }
+                    Err(err) => return Err(SzError::Broken(format!("{}: {err}", e.name))),
                 }
             }
+            if total != e.size {
+                return Err(SzError::Broken(format!("{}: size mismatch", e.name)));
+            }
+            Ok(total)
+        })?;
+        match out {
+            Ok(n) => {
+                stats.files += 1;
+                stats.bytes += n;
+                job.file_done();
+            }
+            Err(note) => stats.warnings.push(note),
         }
-        if total != meta.size {
-            stats
-                .warnings
-                .push(format!("{}: size mismatch", meta.name));
-        }
-        stats.files += 1;
-        stats.bytes += total;
-        job.file_done();
     }
-    Ok(stats)
+    settle(stats)
 }
 
 pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
-    let mut archive = open_zip(&info.path, &info.volumes)?;
+    let mut zip = Unlock::new(info, info.ctx.password.as_deref())?;
     let entry = info
         .find(name)
         .ok_or_else(|| SzError::Format("Entry not found".into()))?;
-    let mut f = if entry.encrypted {
-        let p = info
-            .ctx
-            .password
-            .clone()
-            .ok_or(SzError::Password)?;
-        archive.by_index_decrypt(entry.index, p.as_bytes())?
-    } else {
-        archive.by_index(entry.index)?
-    };
-    let mut out = Vec::with_capacity(entry.size as usize);
-    f.read_to_end(&mut out)?;
-    Ok(out)
+    zip.with_entry(entry, |f| {
+        let mut out = Vec::with_capacity(entry.size.min(64 * 1024 * 1024) as usize);
+        f.read_to_end(&mut out)
+            .map_err(|e| SzError::Broken(format!("{name}: {e}")))?;
+        Ok(out)
+    })?
+    .map_err(SzError::Broken)
 }
 
 fn zip_options(plan: &CreatePlan, method: CompressionMethod) -> SimpleFileOptions {

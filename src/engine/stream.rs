@@ -1,172 +1,146 @@
-//! Single stream compressors: gz, bz2, xz, zst.
+//! Single stream compressors: gz, bz2, xz, zst and read-only ones, plus
+//! files cut into numbered pieces.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::{
-    save_stream, ArchiveInfo, CreatePlan, ExtractPlan, InputFile, Job, Result, SaveOutcome,
-    Stats,
-};
-use crate::format::Format;
+use super::codec::Codec;
+use super::members::{le32, le64, local_time, Visit};
+use super::volreader::ReadSeek;
+use super::{CreatePlan, InputFile, Job, Result, Stats};
+use crate::format::{strip_volume_suffix, Format};
 use crate::model::Entry;
 use crate::SzError;
 
-/// Best-effort inner file name: gzip FNAME, otherwise the archive stem.
-fn inner_name(path: &Path, format: Format) -> String {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "data".into());
-    if format == Format::Gz {
-        if let Some(name) = gzip_fname(path) {
-            if !name.is_empty() {
-                return name;
-            }
-        }
-    }
-    stem
+/// The one file inside, visited like an archive member.
+pub(super) fn walk(path: &Path, format: Format, visit: &mut Visit) -> Result<()> {
+    let codec = format.codec().unwrap_or(Codec::Plain);
+    let mut src = super::open_source(path)?;
+    let (name, mtime) = match codec {
+        Codec::Gzip => gzip_header(&mut src).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let mut e = Entry::new(0, name.unwrap_or_else(|| stem(path, format)));
+    e.size = known_size(&mut src, codec).unwrap_or(0);
+    e.packed = src.seek(SeekFrom::End(0))?;
+    e.method = codec.label().into();
+    e.modified = mtime.and_then(|t| local_time(t.into())).or_else(|| {
+        let t = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        Some(chrono::DateTime::<chrono::Local>::from(t))
+    });
+    src.seek(SeekFrom::Start(0))?;
+    let mut data = codec.decoder(src)?;
+    visit(e, &mut data).map(|_| ())
 }
 
-/// Parse the optional FNAME field of a gzip header.
-fn gzip_fname(path: &Path) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let mut head = [0u8; 4096];
-    let n = f.read(&mut head).ok()?;
-    let head = &head[..n];
-    if head.len() < 10 || head[0] != 0x1f || head[1] != 0x8b {
+/// The name without the compressor's extension: "a.txt.xz" -> "a.txt".
+fn stem(path: &Path, format: Format) -> String {
+    let base = strip_volume_suffix(path).unwrap_or_else(|| path.to_path_buf());
+    let name = if format == Format::Split { base.file_name() } else { base.file_stem() };
+    name.map_or_else(|| "data".into(), |s| s.to_string_lossy().into_owned())
+}
+
+/// Optional name and time in a gzip header.
+fn gzip_header(r: &mut dyn ReadSeek) -> Option<(Option<String>, Option<u32>)> {
+    let mut head = Vec::with_capacity(4096);
+    r.seek(SeekFrom::Start(0)).ok()?;
+    r.take(4096).read_to_end(&mut head).ok()?;
+    if head.len() < 10 || head[..2] != [0x1f, 0x8b] {
         return None;
     }
-    let flg = head[3];
-    let mut i = 10;
-    if flg & 0x04 != 0 {
-        if i + 2 > head.len() {
+    let (flags, time) = (head[3], le32(&head, 4));
+    let mut at = 10;
+    if flags & 0x04 != 0 {
+        at += 2 + u16::from_le_bytes([*head.get(at)?, *head.get(at + 1)?]) as usize;
+    }
+    let name = (flags & 0x08 != 0)
+        .then(|| head.get(at..)?.split(|&b| b == 0).next())
+        .flatten()
+        .map(|raw| super::text::decode_name(raw, false, None, true))
+        // The name is one of a file, not a path to follow.
+        .and_then(|n| n.rsplit(['/', '\\']).next().map(str::to_string))
+        .filter(|n| !n.is_empty() && n != "." && n != "..");
+    Some((name, (time != 0).then_some(time)))
+}
+
+/// Unpacked size where the format records it.
+fn known_size(r: &mut dyn ReadSeek, codec: Codec) -> Option<u64> {
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    let at = |r: &mut dyn ReadSeek, pos: u64, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        r.seek(SeekFrom::Start(pos)).ok()?;
+        r.read_exact(&mut b).ok()?;
+        Some(b)
+    };
+    match codec {
+        Codec::Plain => Some(len),
+        // The size modulo 2^32, in the last four bytes.
+        Codec::Gzip => at(r, len.checked_sub(4).filter(|&p| p >= 14)?, 4).map(|b| le32(&b, 0).into()),
+        Codec::Xz => xz_size(r, len),
+        Codec::Zstd => {
+            let head = at(r, 0, len.min(18) as usize)?;
+            zstd::zstd_safe::get_frame_content_size(&head).ok().flatten()
+        }
+        Codec::Lzma => Some(le64(&at(r, 5, 8)?, 0)).filter(|&n| n != u64::MAX),
+        // Every member ends with its unpacked and packed size.
+        Codec::Lzip => {
+            let (mut end, mut total) = (len, 0u64);
+            while end > 0 {
+                let b = at(r, end.checked_sub(16)?, 16)?;
+                total = total.checked_add(le64(&b, 0))?;
+                end = end.checked_sub(le64(&b, 8)).filter(|_| le64(&b, 8) > 0)?;
+            }
+            Some(total)
+        }
+        Codec::Lz4 => {
+            let head = at(r, 0, 14)?;
+            (head[4] & 0x08 != 0).then(|| le64(&head, 6))
+        }
+        Codec::Bzip2 | Codec::Compress | Codec::Brotli => None,
+    }
+}
+
+/// Add up the block sizes in the index at the end of every xz stream.
+fn xz_size(r: &mut dyn ReadSeek, len: u64) -> Option<u64> {
+    let (mut end, mut total) = (len, 0u64);
+    while end > 0 {
+        let mut foot = [0u8; 12];
+        r.seek(SeekFrom::Start(end.checked_sub(12)?)).ok()?;
+        r.read_exact(&mut foot).ok()?;
+        if foot[8..] == [0; 4] {
+            end -= 4; // padding between streams
+            continue;
+        }
+        if &foot[10..] != b"YZ" {
             return None;
         }
-        let xlen = u16::from_le_bytes([head[i], head[i + 1]]) as usize;
-        i += 2 + xlen;
-    }
-    if flg & 0x08 != 0 && i < head.len() {
-        let end = head[i..].iter().position(|&b| b == 0)? + i;
-        let raw = &head[i..end];
-        let name = String::from_utf8_lossy(raw).to_string();
-        return Some(name.replace('\\', "/"));
-    }
-    None
-}
-
-/// gzip ISIZE: uncompressed size modulo 2^32, stored in the trailer.
-fn gzip_isize(path: &Path) -> Option<u64> {
-    use std::io::Seek;
-    let mut f = File::open(path).ok()?;
-    let size = f.metadata().ok()?.len();
-    if size < 18 {
-        return None;
-    }
-    f.seek(std::io::SeekFrom::End(-4)).ok()?;
-    let mut buf = [0u8; 4];
-    f.read_exact(&mut buf).ok()?;
-    Some(u32::from_le_bytes(buf) as u64)
-}
-
-fn stream_reader(path: &Path, format: Format) -> Result<Box<dyn Read>> {
-    let f = BufReader::with_capacity(256 * 1024, File::open(path)?);
-    Ok(match format {
-        Format::Gz => Box::new(flate2::read::MultiGzDecoder::new(f)),
-        Format::Bz2 => Box::new(bzip2::read::MultiBzDecoder::new(f)),
-        Format::Xz => Box::new(xz2::read::XzDecoder::new(f)),
-        Format::Zst => Box::new(
-            zstd::stream::read::Decoder::new(f).map_err(|e| SzError::Format(e.to_string()))?,
-        ),
-        _ => return Err(SzError::Unsupported("Not a single stream format".into())),
-    })
-}
-
-pub fn list(path: &Path, format: Format) -> Result<(Vec<Entry>, Option<String>, bool)> {
-    let name = inner_name(path, format);
-    let mut e = Entry::new(0, name);
-    // gzip stores the uncompressed size in the last four bytes (ISIZE).
-    e.size = if format == Format::Gz {
-        gzip_isize(path).unwrap_or(0)
-    } else {
-        0
-    };
-    e.packed = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    e.method = match format {
-        Format::Gz => "Deflate (gzip)",
-        Format::Bz2 => "BZip2",
-        Format::Xz => "LZMA2 (xz)",
-        Format::Zst => "Zstandard",
-        _ => "",
-    }
-    .to_string();
-    if let Ok(m) = std::fs::metadata(path) {
-        if let Ok(t) = m.modified() {
-            e.modified = Some(chrono::DateTime::<chrono::Local>::from(t));
-        }
-    }
-    Ok((vec![e], None, false))
-}
-
-pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stats> {
-    let name = info
-        .entries
-        .first()
-        .map(|e| e.name.clone())
-        .unwrap_or_else(|| "data".into());
-    if !plan.selects(&name) {
-        return Ok(Stats::default());
-    }
-    job.file_started(&name, 0);
-    let reader = stream_reader(&info.path, info.format)?;
-    let mut stats = Stats::default();
-    match save_stream(
-        job,
-        &plan.dest,
-        &name,
-        false,
-        0,
-        None,
-        plan.flat,
-        plan.overwrite,
-        reader,
-    )? {
-        SaveOutcome::Written(n) => {
-            stats.files = 1;
-            stats.bytes = n;
-        }
-        SaveOutcome::Skipped => stats.skipped = 1,
-    }
-    Ok(stats)
-}
-
-pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
-    let mut reader = stream_reader(&info.path, info.format)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut stats = Stats::default();
-    loop {
-        job.check()?;
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                stats.bytes += n as u64;
-                job.add_bytes(n as u64);
+        let index_len = (u64::from(le32(&foot, 4)) + 1) * 4;
+        let index_at = end.checked_sub(12 + index_len)?;
+        r.seek(SeekFrom::Start(index_at)).ok()?;
+        let mut index = BufReader::new((&mut *r).take(index_len)).bytes().map_while(|b| b.ok());
+        let mut number = || {
+            let mut n = 0u64;
+            for shift in (0..63).step_by(7) {
+                let b = index.next()?;
+                n |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    return Some(n);
+                }
             }
-            Err(e) => return Err(SzError::Broken(e.to_string())),
+            None
+        };
+        if number()? != 0 {
+            return None;
         }
+        let mut packed = 0u64;
+        for _ in 0..number()? {
+            packed = packed.checked_add(number()?.checked_add(3)? & !3)?;
+            total = total.checked_add(number()?)?;
+        }
+        end = index_at.checked_sub(packed)?.checked_sub(12)?;
     }
-    stats.files = 1;
-    Ok(stats)
-}
-
-pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
-    if !info.entries.iter().any(|e| e.name == name) {
-        return Err(SzError::Format("Entry not found".into()));
-    }
-    let mut reader = stream_reader(&info.path, info.format)?;
-    let mut out = Vec::new();
-    reader.read_to_end(&mut out)?;
-    Ok(out)
+    Some(total)
 }
 
 pub fn create(plan: &CreatePlan, inputs: &[InputFile], tmp: &Path, job: &Job) -> Result<Stats> {
@@ -251,7 +225,8 @@ mod tests {
         create(&plan, &inputs, &plan.target, &job).unwrap();
         let info = open_archive(&plan.target, &ReadCtx::default()).unwrap();
         assert_eq!(info.entries[0].name, "note.txt");
-        let data = read_entry(&info, "note.txt").unwrap();
+        assert_eq!(info.entries[0].size, 10);
+        let data = crate::engine::read_entry(&info, "note.txt").unwrap();
         assert_eq!(data, b"hello gzip");
         let _ = std::fs::remove_dir_all(&dir);
     }

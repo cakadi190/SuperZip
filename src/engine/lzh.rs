@@ -1,6 +1,5 @@
 //! LZH / LHA reading. Writing lives in `lzh_write`.
 
-use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -8,7 +7,8 @@ use delharc::header::LhaHeader;
 use delharc::LhaDecodeReader;
 
 use super::text::{decode_name, encoding_for};
-use super::{save_stream, ArchiveInfo, ExtractPlan, Job, ReadCtx, Result, SaveOutcome, Stats};
+use super::members::damaged;
+use super::{save_stream, settle, ArchiveInfo, ExtractPlan, Job, ReadCtx, Result, SaveOutcome, Stats};
 use crate::model::Entry;
 use crate::SzError;
 
@@ -62,33 +62,39 @@ fn entry_name(header: &LhaHeader, ctx: &ReadCtx) -> String {
         .join("/")
 }
 
-/// Read the current entry's data into `out` and verify its CRC-16.
-///
-/// Folders carry no data (delharc refuses to "decode" `-lhd-`), so they are
-/// skipped; `next_file` discards whatever was not read.
+type Source = BufReader<Box<dyn super::volreader::ReadSeek>>;
+
+/// The current entry's data, failing at the end if its CRC-16 is wrong.
+/// `next_file` discards whatever was not read.
+struct Checked<'a>(&'a mut LhaDecodeReader<Source>);
+
+impl std::io::Read for Checked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Folders carry no data and delharc refuses to "decode" `-lhd-`.
+        if self.0.header().is_directory() {
+            return Ok(0);
+        }
+        if !self.0.is_decoder_supported() {
+            let method = match self.0.header().compression_method() {
+                Ok(m) => m.to_string(),
+                Err(e) => String::from_utf8_lossy(&e.0).into_owned(),
+            };
+            return Err(damaged(format!("not supported: LZH method {method}")));
+        }
+        let n = self.0.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            self.0.crc_check().map_err(|_| damaged("CRC mismatch"))?;
+        }
+        Ok(n)
+    }
+}
+
 fn read_checked<W: std::io::Write>(
-    rd: &mut LhaDecodeReader<BufReader<File>>,
+    rd: &mut LhaDecodeReader<Source>,
     out: &mut W,
     name: &str,
 ) -> Result<u64> {
-    if rd.header().is_directory() {
-        return Ok(0);
-    }
-    if !rd.is_decoder_supported() {
-        let method = rd
-            .header()
-            .compression_method()
-            .map(|m| m.to_string())
-            .unwrap_or_else(|e| String::from_utf8_lossy(&e.0).into_owned());
-        return Err(SzError::Unsupported(format!("{name}: LZH method {method}")));
-    }
-    let n = std::io::copy(rd, out).map_err(|e| match e.kind() {
-        std::io::ErrorKind::InvalidData => SzError::Broken(format!("{name}: {e}")),
-        _ => SzError::Io(e),
-    })?;
-    rd.crc_check()
-        .map_err(|_| SzError::Broken(format!("{name}: CRC mismatch")))?;
-    Ok(n)
+    std::io::copy(&mut Checked(rd), out).map_err(|e| SzError::Broken(format!("{name}: {e}")))
 }
 
 fn mtime_of(header: &LhaHeader) -> Option<chrono::DateTime<chrono::Local>> {
@@ -102,7 +108,7 @@ fn mtime_of(header: &LhaHeader) -> Option<chrono::DateTime<chrono::Local>> {
 }
 
 pub fn list(path: &Path, ctx: &ReadCtx) -> Result<(Vec<Entry>, Option<String>, bool)> {
-    let f = BufReader::with_capacity(128 * 1024, File::open(path)?);
+    let f = BufReader::with_capacity(128 * 1024, super::open_source(path)?);
     let mut rd = LhaDecodeReader::new(f).map_err(|_| broken())?;
     let mut entries = Vec::new();
     let mut i = 0usize;
@@ -135,7 +141,7 @@ pub fn list(path: &Path, ctx: &ReadCtx) -> Result<(Vec<Entry>, Option<String>, b
 }
 
 pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stats> {
-    let f = BufReader::with_capacity(128 * 1024, File::open(&info.path)?);
+    let f = BufReader::with_capacity(128 * 1024, super::open_source(&info.path)?);
     let mut rd = LhaDecodeReader::new(f).map_err(|_| broken())?;
     let mut stats = Stats::default();
     loop {
@@ -149,10 +155,6 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
         let mtime = mtime_of(rd.header()).map(|d| d.timestamp());
         if plan.selects(&name) {
             job.file_started(&name, size);
-            if !is_dir && !rd.is_decoder_supported() {
-                // Report the method instead of a generic "broken" error.
-                read_checked(&mut rd, &mut std::io::sink(), &name)?;
-            }
             let out = save_stream(
                 job,
                 &plan.dest,
@@ -162,28 +164,23 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
                 mtime,
                 plan.flat,
                 plan.overwrite,
-                &mut rd,
-            )?;
+                Checked(&mut rd),
+            );
             match out {
-                SaveOutcome::Written(n) => {
-                    if !is_dir && rd.crc_check().is_err() {
-                        let msg = format!("{name}: CRC mismatch");
-                        if !info.ctx.ignore_crc {
-                            return Err(SzError::Broken(msg));
-                        }
-                        stats.warnings.push(msg);
-                    }
+                Ok(SaveOutcome::Written(n)) => {
                     stats.files += 1;
                     stats.bytes += n;
                 }
-                SaveOutcome::Skipped => stats.skipped += 1,
+                Ok(SaveOutcome::Skipped) => stats.skipped += 1,
+                Err(SzError::Broken(m)) => stats.warnings.push(m),
+                Err(e) => return Err(e),
             }
         }
         if !rd.next_file().map_err(|_| broken())? {
             break;
         }
     }
-    Ok(stats)
+    settle(stats)
 }
 
 /// Counts bytes for the progress display while testing.
@@ -205,7 +202,7 @@ impl std::io::Write for ProgressSink<'_> {
 }
 
 pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
-    let f = BufReader::with_capacity(128 * 1024, File::open(&info.path)?);
+    let f = BufReader::with_capacity(128 * 1024, super::open_source(&info.path)?);
     let mut rd = LhaDecodeReader::new(f).map_err(|_| broken())?;
     let mut stats = Stats::default();
     loop {
@@ -214,18 +211,24 @@ pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {
         job.file_started(&name, rd.header().original_size);
         let n = read_checked(&mut rd, &mut ProgressSink { job }, &name);
         job.check()?;
-        stats.bytes += n?;
-        stats.files += 1;
-        job.file_done();
+        match n {
+            Ok(n) => {
+                stats.bytes += n;
+                stats.files += 1;
+                job.file_done();
+            }
+            Err(SzError::Broken(m)) => stats.warnings.push(m),
+            Err(e) => return Err(e),
+        }
         if !rd.next_file().map_err(|_| broken())? {
             break;
         }
     }
-    Ok(stats)
+    settle(stats)
 }
 
 pub fn read_entry(info: &ArchiveInfo, name: &str) -> Result<Vec<u8>> {
-    let f = BufReader::with_capacity(128 * 1024, File::open(&info.path)?);
+    let f = BufReader::with_capacity(128 * 1024, super::open_source(&info.path)?);
     let mut rd = LhaDecodeReader::new(f).map_err(|_| broken())?;
     loop {
         let current = entry_name(rd.header(), &info.ctx);

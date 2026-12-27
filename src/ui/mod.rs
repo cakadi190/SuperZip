@@ -135,8 +135,6 @@ pub fn category_color(p: &Palette, ext: &str, is_dir: bool) -> Color32 {
         };
     }
     let base: (u8, u8, u8) = match ext {
-        "zip" | "zipx" | "7z" | "rar" | "tar" | "tgz" | "tbz" | "gz" | "bz2" | "xz" | "zst"
-        | "lzh" | "cab" | "alz" | "egg" | "zpaq" | "lha" => (245, 158, 11),
         "iso" | "img" => (6, 182, 212),
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" | "heic"
         | "svg" => (139, 92, 246),
@@ -152,6 +150,7 @@ pub fn category_color(p: &Palette, ext: &str, is_dir: bool) -> Color32 {
         "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "js" | "ts" | "py" | "go" | "java" | "php"
         | "rb" | "sh" | "ps1" | "html" | "css" => (99, 102, 241),
         "exe" | "msi" | "dll" | "sys" | "com" | "cmd" => (71, 85, 105),
+        _ if crate::format::is_archive_extension(ext) => (245, 158, 11),
         "ttf" | "otf" | "woff" | "woff2" => (192, 38, 211),
         "db" | "sqlite" | "dat" => (120, 113, 108),
         _ => (148, 163, 184),

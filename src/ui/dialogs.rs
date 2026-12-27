@@ -729,6 +729,58 @@ impl App {
     }
 
     // -------------------------------------------------------------------
+    // Files that failed
+    // -------------------------------------------------------------------
+
+    pub fn ui_problems_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dialogs.problems.take() else {
+            return;
+        };
+        let p = self.palette.clone();
+        let mut keep = true;
+        let head = DialogHead::icon(Icon::Info).tone(Tone::Warning);
+        let (closed, _) = dialog_with(ctx, "problems", &d.title, head, &p, 560.0, |ui| {
+            lead(ui, &p, &d.description);
+            ui.add_space(2.0);
+            egui::Frame::new()
+                .fill(if p.dark { p.surface_sunken } else { p.surface_alt })
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let row = 20.0;
+                    egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show_rows(
+                        ui,
+                        row,
+                        d.lines.len(),
+                        |ui, range| {
+                            for line in &d.lines[range] {
+                                let text = egui::RichText::new(line).size(12.0).color(p.text);
+                                let size = egui::Vec2::new(ui.available_width(), row);
+                                let layout = crate::ui::start_to_end(egui::Align::Center);
+                                ui.allocate_ui_with_layout(size, layout, |ui| {
+                                    ui.add(egui::Label::new(text).truncate()).on_hover_text(line);
+                                });
+                            }
+                        },
+                    );
+                });
+            dialog_footer(ui, &p, |ui| {
+                if primary_action(ui, &p, tr!("OK")) {
+                    keep = false;
+                }
+                if ghost_button(ui, &p, tr!("Copy")).clicked() {
+                    ui.ctx().copy_text(d.lines.join("\n"));
+                }
+            });
+        });
+        if keep && !closed {
+            self.dialogs.problems = Some(d);
+        }
+    }
+
+    // -------------------------------------------------------------------
     // Drop files
     // -------------------------------------------------------------------
 
@@ -1420,7 +1472,7 @@ impl App {
                     request: if new {
                         crate::app::PasswordRequest::MasterNew
                     } else {
-                        crate::app::PasswordRequest::Extract
+                        crate::app::PasswordRequest::Unlock(crate::app::AfterUnlock::Nothing)
                     },
                     error: if arg.is_empty() { None } else { Some(arg.to_string()) },
                 });
@@ -1439,6 +1491,19 @@ impl App {
                         password: None,
                         delete_after: false,
                     },
+                });
+            }
+            "problems" => {
+                self.dialogs.problems = Some(crate::app::ProblemsDlg {
+                    title: tr!("Some files could not be extracted").into(),
+                    description: trf!("{} file(s) failed. Everything else has been extracted.", 3),
+                    lines: vec![
+                        "photos/2024/holiday/IMG_2041.jpg: CRC mismatch".into(),
+                        "photos/2024/holiday/IMG_2042.jpg: the data is damaged".into(),
+                        "videos/a-file-with-a-long-name-that-does-not-fit-in-one-line-of-the-list.mp4: \
+                         it continues in a part that is missing"
+                            .into(),
+                    ],
                 });
             }
             "rename" | "rename-error" => {

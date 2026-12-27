@@ -50,13 +50,29 @@ pub fn root(temp: &Path) -> PathBuf {
 
 /// A fresh, not yet existing per-drag folder.
 fn session_dir(temp: &Path) -> PathBuf {
+    root(temp).join(session_name())
+}
+
+/// The same for a file opened from an archive. Swept after [`KEEP_OPENED`].
+pub fn open_dir(temp: &Path) -> PathBuf {
+    opened_root(temp).join(session_name())
+}
+
+fn opened_root(temp: &Path) -> PathBuf {
+    temp.join("open")
+}
+
+/// Files open in another app are in use for an unknown time.
+const KEEP_OPENED: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
+fn session_name() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    root(temp).join(format!("{}-{stamp}-{n}", std::process::id()))
+    format!("{}-{stamp}-{n}", std::process::id())
 }
 
 /// Whether `p` lives inside a drag folder (our own drag dropped back on us).
@@ -66,8 +82,11 @@ pub fn is_drag_path(temp: &Path, p: &Path) -> bool {
 
 /// Remove drag folders older than `max_age`, on a background thread.
 pub fn sweep(temp: &Path, max_age: Duration) {
-    let dir = root(temp);
-    std::thread::spawn(move || sweep_now(&dir, max_age));
+    let (dir, opened) = (root(temp), opened_root(temp));
+    std::thread::spawn(move || {
+        sweep_now(&dir, max_age);
+        sweep_now(&opened, KEEP_OPENED);
+    });
 }
 
 fn sweep_now(dir: &Path, max_age: Duration) {
@@ -147,10 +166,8 @@ impl App {
         }
         let password_missing = info.ctx.password.as_deref().is_none_or(str::is_empty);
         if password_missing && info.entries.iter().any(|e| e.encrypted && names.contains(&e.name)) {
-            self.toast(
-                "These files are password-protected. Extract them once to enter the password, then drag again.",
-                true,
-            );
+            // Then the files can be dragged.
+            self.ask_unlock(crate::app::AfterUnlock::Nothing);
             return;
         }
         if self.settings.scan_before_extract

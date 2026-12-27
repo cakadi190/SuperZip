@@ -135,9 +135,12 @@ fn truncated_image_fails_the_test() {
     let (dir, iso) = fixture_in("rockridge", "truncated");
     let info = engine::open(&iso, &ReadCtx::default()).unwrap();
     // Cut the tail off (file data sits after the directories): the listing
-    // was read already, reading every file must now fail.
+    // was read already, and the files that are gone must be reported.
     let raw = std::fs::read(&iso).unwrap();
     std::fs::write(&iso, &raw[..raw.len() - 40_000]).unwrap();
-    assert!(engine::test(&info, &job()).is_err());
+    match engine::test(&info, &job()) {
+        Ok(stats) => assert!(stats.files < 6 && !stats.warnings.is_empty(), "{:?}", stats.warnings),
+        Err(e) => assert!(matches!(e, superzip::SzError::Broken(_)), "{e}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

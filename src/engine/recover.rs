@@ -169,25 +169,19 @@ pub fn recover(info: &ArchiveInfo, opts: &RecoverOptions, job: &Job) -> Result<O
     Ok(found)
 }
 
-/// Quick validation used by the password dialog.
+/// Try a password on the smallest encrypted file, so the dialog can say at
+/// once that it is wrong. `true` when that would take too long to find out.
 pub fn verify(info: &ArchiveInfo, password: &str) -> bool {
-    let Some(entry) = info.entries.iter().find(|e| e.encrypted && !e.is_dir) else {
+    let files = info.entries.iter().filter(|e| e.encrypted && !e.is_dir);
+    let Some(entry) = files.min_by_key(|e| (e.packed == 0, e.packed)) else {
         return true;
     };
-    match info.format {
-        crate::format::Format::Zip | crate::format::Format::ZipX => {
-            try_zip_password(&info.path, entry.index, password)
-        }
-        _ => {
-            // Other formats: attempt a single entry read.
-            let mut ctx = info.ctx.clone();
-            ctx.password = Some(password.to_string());
-            match crate::engine::open(&info.path, &ctx) {
-                Ok(fresh) => crate::engine::read_entry(&fresh, &entry.name).is_ok(),
-                Err(_) => false,
-            }
-        }
+    if info.solid || entry.size > 32 * 1024 * 1024 {
+        return true;
     }
+    let mut info = info.clone();
+    info.ctx.password = Some(password.to_string());
+    !matches!(crate::engine::read_entry(&info, &entry.name), Err(SzError::Password))
 }
 
 #[allow(dead_code)]

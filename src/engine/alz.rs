@@ -29,7 +29,7 @@ use super::alzegg::{
     SpanReader, ZipCrypto,
 };
 use super::text::decode_name;
-use super::{save_stream, ArchiveInfo, ExtractPlan, Job, ReadCtx, Result, SaveOutcome, Stats};
+use super::{save_stream, settle, ArchiveInfo, ExtractPlan, Job, ReadCtx, Result, SaveOutcome, Stats};
 use crate::model::Entry;
 use crate::SzError;
 
@@ -426,9 +426,13 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
                 unsupported = Some(SzError::Unsupported(m));
                 continue;
             }
+            Err(SzError::Broken(m)) => {
+                stats.warnings.push(format!("{}: {m}", item.name));
+                continue;
+            }
             Err(e) => return Err(e),
         };
-        let out = save_stream(
+        let saved = save_stream(
             job,
             &plan.dest,
             &item.name,
@@ -439,7 +443,14 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
             plan.overwrite,
             reader,
         )
-        .map_err(map_err)?;
+        .map_err(map_err);
+        let out = match saved {
+            Err(SzError::Broken(m)) if !item.encrypted() => {
+                stats.warnings.push(m);
+                continue;
+            }
+            r => r?,
+        };
         match out {
             SaveOutcome::Written(n) => {
                 stats.files += 1;
@@ -460,7 +471,7 @@ pub fn extract(info: &ArchiveInfo, plan: &ExtractPlan, job: &Job) -> Result<Stat
             return Err(e);
         }
     }
-    Ok(stats)
+    settle(stats)
 }
 
 pub fn test(info: &ArchiveInfo, job: &Job) -> Result<Stats> {

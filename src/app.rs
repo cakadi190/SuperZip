@@ -77,16 +77,41 @@ pub struct PasswordDlg {
     pub error: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum PasswordRequest {
     /// Needed to open an archive.
     Open(PathBuf),
-    /// Needed to extract.
-    Extract,
+    /// Needed to read files in the open archive; then do this.
+    Unlock(AfterUnlock),
     /// Master password for the password manager.
     Master,
     /// Set a new master password.
     MasterNew,
+}
+
+/// What was waiting for the password of the open archive.
+#[derive(Clone)]
+pub enum AfterUnlock {
+    /// Show the preview that failed without it.
+    Nothing,
+    Extract(ExtractPlan),
+    Test,
+    /// Open an entry with its default app, or as an archive.
+    OpenEntry(String, TempUse),
+}
+
+/// What to do with an entry unpacked to the temp folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TempUse {
+    External,
+    Nested,
+}
+
+/// Files that failed while the rest of a job went on.
+pub struct ProblemsDlg {
+    pub title: String,
+    pub description: String,
+    pub lines: Vec<String>,
 }
 
 pub struct DuplicateDlg {
@@ -175,6 +200,7 @@ pub struct Dialogs {
     pub create: Option<CreateDlg>,
     pub password: Option<PasswordDlg>,
     pub duplicate: Option<DuplicateDlg>,
+    pub problems: Option<ProblemsDlg>,
     pub drop: Option<DropDlg>,
     pub rename: Option<RenameDlg>,
     pub sfx: Option<SfxDlg>,
@@ -317,6 +343,16 @@ pub struct App {
     pub lang_applied: String,
     pub confirm: Option<Confirm>,
     pub open_after: Option<PathBuf>,
+    /// The extraction that is running, to repeat it with another password.
+    pub extract_plan: Option<ExtractPlan>,
+    /// An entry being unpacked to the temp folder, and what for.
+    pub temp_open: Option<(PathBuf, TempUse)>,
+    /// An archive opened from inside another one, and the folder of the
+    /// outermost archive: files are extracted there, not in the temp folder.
+    pub nested_home: Option<(PathBuf, PathBuf)>,
+    /// Whether the file dragged over the window is an archive. Looking into
+    /// it can take a moment, so a thread does it.
+    pub drop_probe: Option<(PathBuf, Arc<std::sync::OnceLock<bool>>)>,
     pub show_tree: bool,
     pub minimize_next: bool,
     pub stats_info: Option<String>,
@@ -331,6 +367,8 @@ pub enum JobKind {
     Update,
     Recover,
     Repair,
+    /// Unpacking one entry to open it.
+    OpenEntry,
 }
 
 pub struct Toast {
@@ -565,6 +603,10 @@ impl App {
             lang_applied,
             confirm: None,
             open_after: None,
+            extract_plan: None,
+            temp_open: None,
+            nested_home: None,
+            drop_probe: None,
             show_tree: true,
             minimize_next: false,
             stats_info: None,
@@ -641,10 +683,15 @@ impl App {
     /// (password prompt, another job) is in the way.
     fn run_cli_action(&mut self) {
         use crate::cli_actions::CliAction;
-        let Some(act) = self.cli_action else { return };
         if self.pending_open.is_some() || self.job.is_some() || self.dialogs.open_count() > 0 {
             return;
         }
+        let Some(act) = self.cli_action else {
+            // Cancelled at a prompt: a later extraction must not close the
+            // window.
+            self.exit_after_job = false;
+            return;
+        };
         self.cli_action = None;
         if !self.has_archive() {
             return; // opening failed or the password prompt was cancelled
@@ -668,8 +715,10 @@ impl App {
         }
         let outcome = progress.take_result();
         let kind = self.job_kind;
-        if let Some(Ok(_)) = &outcome {
-            if kind != JobKind::Recover {
+        let extract_plan = self.extract_plan.take();
+        let temp_open = self.temp_open.take();
+        if let Some(Ok(stats)) = &outcome {
+            if !matches!(kind, JobKind::Recover | JobKind::OpenEntry) && stats.warnings.is_empty() {
                 self.job_finish = Some(JobFinish {
                     title: progress.title.lock().map(|g| g.clone()).unwrap_or_default(),
                     at: Instant::now(),
@@ -692,21 +741,41 @@ impl App {
             }
         }
         match outcome {
+            Some(Ok(stats)) if kind == JobKind::OpenEntry => {
+                if let Some((out, then)) = temp_open {
+                    self.use_temp_file(out, then, &stats);
+                }
+            }
+            Some(Ok(stats)) if !stats.warnings.is_empty() && matches!(kind, JobKind::Extract | JobKind::Test) => {
+                self.open_after = None;
+                let n = stats.warnings.len();
+                let (title, description) = if kind == JobKind::Extract {
+                    self.remember_password(extract_plan.and_then(|p| p.password));
+                    (
+                        tr!("Some files could not be extracted"),
+                        trf!("{} file(s) failed. Everything else has been extracted.", n),
+                    )
+                } else {
+                    (tr!("The archive is damaged"), trf!("{} problem(s) found. The other files are fine.", n))
+                };
+                self.dialogs.problems = Some(ProblemsDlg {
+                    title: title.into(),
+                    description,
+                    lines: stats.warnings,
+                });
+            }
             Some(Ok(stats)) => {
+                if kind == JobKind::Extract {
+                    self.remember_password(extract_plan.and_then(|p| p.password));
+                }
                 let msg = match kind {
                     JobKind::Extract => trf!("Extraction completed. {}", stats.summary()),
                     JobKind::Create => trf!("Archiving completed. {}", stats.summary()),
-                    JobKind::Test => {
-                        if stats.warnings.is_empty() {
-                            tr!("No errors found during the test operation.").to_string()
-                        } else {
-                            trf!("Test finished with {} warning(s)", stats.warnings.len())
-                        }
-                    }
+                    JobKind::Test => tr!("No errors found during the test operation.").to_string(),
                     JobKind::Update => trf!("Archive updated. {}", stats.summary()),
                     JobKind::Recover => tr!("Password recovery finished").to_string(),
                     JobKind::Repair => trf!("Repair completed. {}", stats.summary()),
-                    JobKind::None => stats.summary(),
+                    JobKind::None | JobKind::OpenEntry => stats.summary(),
                 };
                 self.toast(&msg, false);
                 if !stats.warnings.is_empty() {
@@ -737,15 +806,27 @@ impl App {
                 if e == "Cancelled" {
                     self.toast(tr!("Cancelled"), false);
                 } else {
-                    self.toast(&crate::error::ui_message(&e), true);
-                    if e.contains("assword") {
-                        // Ask for the password and let the user retry.
-                        let path = self
-                            .archive
-                            .as_ref()
-                            .map(|a| a.path.clone())
-                            .unwrap_or_default();
-                        self.ask_password(PasswordRequest::Open(path), tr!("Enter Password"), &crate::error::ui_message(&e));
+                    let msg = crate::error::ui_message(&e);
+                    // Ask again and carry on from where it stopped.
+                    let retry = match kind {
+                        JobKind::Extract => extract_plan.map(AfterUnlock::Extract),
+                        JobKind::Test => Some(AfterUnlock::Test),
+                        JobKind::OpenEntry => temp_open.and_then(|(out, then)| {
+                            Some(AfterUnlock::OpenEntry(self.entry_of_temp(&out)?, then))
+                        }),
+                        _ => None,
+                    };
+                    match retry {
+                        Some(then) if is_password_message(&e) => {
+                            self.remember_password(None);
+                            self.ask_unlock(then);
+                            if e != crate::error::NEED_PASSWORD {
+                                if let Some(d) = self.dialogs.password.as_mut() {
+                                    d.error = Some(msg);
+                                }
+                            }
+                        }
+                        _ => self.toast(&msg, true),
                     }
                 }
                 if kind == JobKind::Recover {
@@ -856,10 +937,12 @@ impl App {
                         format!("ok entries={} format={:?}", info.entries.len(), info.format),
                     );
                 }
-                if info.entries.iter().any(|e| e.encrypted) && info.format == Format::SevenZ {
-                    // Header readable, data encrypted: ask for the password now.
+                let nested = self.nested_home.as_ref().is_some_and(|(p, _)| *p == path);
+                if !nested {
+                    self.nested_home = None;
+                    self.settings.push_recent(&path);
                 }
-                self.settings.push_recent(&path);
+                let warnings = info.warnings.clone();
                 self.archive = Some(Arc::new(info));
                 self.cwd.clear();
                 self.selection.clear();
@@ -872,19 +955,13 @@ impl App {
                 self.comment_text = String::new();
                 self.refresh_tree();
                 self.list_epoch += 1;
-                self.status_text.clear();
-                self.settings.last_extract_dir = path
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let title = format!(
-                    "{} — {}",
-                    path.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    crate::APP_NAME
-                );
-                let _ = title;
+                self.thumbs.clear();
+                // A missing part or damage: what can be read is listed.
+                self.status_text = warnings.join(" | ");
+                if let Some(first) = warnings.first() {
+                    self.toast(&crate::error::ui_message(first), true);
+                }
+                self.settings.last_extract_dir = self.home_dir().to_string_lossy().to_string();
                 self.maybe_save();
             }
             Err(e) => {
@@ -895,7 +972,7 @@ impl App {
                         format!("err {msg}"),
                     );
                 }
-                if msg.to_lowercase().contains("password") {
+                if is_password_message(&msg) {
                     self.ask_password(PasswordRequest::Open(path), tr!("Enter Password"), &crate::error::ui_message(&msg));
                 } else {
                     self.toast(&crate::error::ui_message(&msg), true);
@@ -906,6 +983,57 @@ impl App {
 
     fn archive_password_for(&self, _path: &Path) -> Option<String> {
         None
+    }
+
+    /// Where files from the open archive go by default: its own folder, or
+    /// for an archive inside an archive the folder of the outer one.
+    pub fn home_dir(&self) -> PathBuf {
+        let path = self.archive.as_ref().map(|a| a.path.clone()).unwrap_or_default();
+        match &self.nested_home {
+            Some((nested, home)) if *nested == path => home.clone(),
+            _ => path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")),
+        }
+    }
+
+    /// Keep a password that worked, so previews and the next extraction
+    /// don't ask again. `None` forgets one that didn't.
+    fn remember_password(&mut self, password: Option<String>) {
+        let password = password.filter(|p| !p.is_empty());
+        let Some(info) = self.archive.as_mut() else { return };
+        if info.ctx.password == password {
+            return;
+        }
+        Arc::make_mut(info).ctx.password = password;
+        // Previews that failed without it can load now.
+        self.preview = None;
+        self.loader.reset();
+        self.thumbs.clear();
+    }
+
+    /// Ask for the password of the open archive, then go on with `then`.
+    pub fn ask_unlock(&mut self, then: AfterUnlock) {
+        self.ask_password(
+            PasswordRequest::Unlock(then),
+            tr!("Enter Password"),
+            tr!("This archive is encrypted. Enter the password to continue."),
+        );
+    }
+
+    fn after_unlock(&mut self, then: AfterUnlock) {
+        match then {
+            AfterUnlock::Nothing => {}
+            AfterUnlock::Extract(mut plan) => {
+                plan.password = None; // the archive has it now
+                self.begin_extract(plan, SubfolderMode::None);
+            }
+            AfterUnlock::Test => self.test_archive(),
+            AfterUnlock::OpenEntry(name, then) => self.open_entry(&name, then),
+        }
+    }
+
+    fn needs_password(&self, mut entries: impl Iterator<Item = bool>) -> bool {
+        self.archive.as_ref().is_some_and(|i| i.ctx.password.as_deref().is_none_or(str::is_empty))
+            && entries.any(|encrypted| encrypted)
     }
 
     pub fn close_archive(&mut self) {
@@ -1300,11 +1428,7 @@ impl App {
         let Some(info) = self.archive.clone() else {
             return;
         };
-        let parent = info
-            .path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let parent = self.home_dir();
         let (dest, sub) = if smart && self.smart_needs_folder(&info) {
             (
                 parent.join(single_stem(&info.path)),
@@ -1317,7 +1441,7 @@ impl App {
             dest,
             all: true,
             names: HashSet::new(),
-            overwrite: OverwritePolicy::Overwrite,
+            overwrite: OverwritePolicy::Ask,
             flat: false,
             password: info.ctx.password.clone(),
             delete_after: false,
@@ -1349,16 +1473,12 @@ impl App {
         let Some(info) = self.archive.clone() else {
             return;
         };
-        let parent = info
-            .path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let parent = self.home_dir();
         let plan = ExtractPlan {
             dest: parent,
             all: true,
             names: HashSet::new(),
-            overwrite: OverwritePolicy::Overwrite,
+            overwrite: OverwritePolicy::Ask,
             flat: false,
             password: info.ctx.password.clone(),
             delete_after: false,
@@ -1378,7 +1498,7 @@ impl App {
             dest: desk,
             all: true,
             names: HashSet::new(),
-            overwrite: OverwritePolicy::Overwrite,
+            overwrite: OverwritePolicy::Ask,
             flat: false,
             password: info.ctx.password.clone(),
             delete_after: false,
@@ -1397,16 +1517,12 @@ impl App {
             self.toast(tr!("No file selected"), true);
             return;
         }
-        // Password check.
-        let needs_password = info.entries.iter().any(|e| e.encrypted)
-            && plan
-                .password
-                .as_deref()
-                .map(|p| p.is_empty())
-                .unwrap_or(true);
-        if needs_password {
-            self.ask_password(PasswordRequest::Extract, tr!("Enter Password"), tr!("The archive is encrypted"));
-            return;
+        if plan.password.as_deref().is_none_or(str::is_empty) {
+            plan.password = info.ctx.password.clone();
+            if self.needs_password(plan.selected_entries(&info).iter().map(|e| e.encrypted)) {
+                self.ask_unlock(AfterUnlock::Extract(plan));
+                return;
+            }
         }
         if self.settings.scan_before_extract {
             let verdict = crate::amsi::scan_file(&info.path);
@@ -1431,6 +1547,9 @@ impl App {
         let delete_after = plan.delete_after;
         let dest = plan.dest.clone();
         let info2 = info.clone();
+        if !self.busy() {
+            self.extract_plan = Some(plan.clone());
+        }
         self.start_job(JobKind::Extract, tr!("Extracting"), move |job| {
             engine::extract(&info2, &plan, &job)
         });
@@ -1600,6 +1719,10 @@ impl App {
         let Some(info) = self.archive.clone() else {
             return;
         };
+        if self.needs_password(info.entries.iter().map(|e| e.encrypted)) {
+            self.ask_unlock(AfterUnlock::Test);
+            return;
+        }
         self.start_job(JobKind::Test, tr!("Testing archive"), move |job| {
             engine::test(&info, &job)
         });
@@ -1783,20 +1906,12 @@ impl App {
         match &dlg.request {
             PasswordRequest::Open(path) => {
                 let path = path.clone();
-                let ctx = ReadCtx {
-                    password: Some(dlg.value.clone()),
-                    encoding: crate::engine::text::encoding_for(&self.codepage),
-                    auto_detect: self.settings.auto_detect_codepage,
-                    ignore_crc: false,
-                };
+                let mut ctx = self.open_ctx(&path);
+                ctx.password = Some(dlg.value.clone());
                 match engine::open(&path, &ctx) {
                     Ok(info) => {
-                        self.settings.push_recent(&path);
-                        self.archive = Some(Arc::new(info));
-                        self.cwd.clear();
-                        self.selection.clear();
-                        self.refresh_tree();
                         self.dialogs.password = None;
+                        self.finish_open(path, Ok(info));
                     }
                     Err(e) => {
                         if let Some(d) = self.dialogs.password.as_mut() {
@@ -1805,21 +1920,17 @@ impl App {
                     }
                 }
             }
-            PasswordRequest::Extract => {
-                self.dialogs.password = None;
-                if let Some(info) = self.archive.clone() {
-                    let mut plan = ExtractPlan::all_to(
-                        info.path
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_default(),
-                    );
-                    plan.password = Some(dlg.value.clone());
-                    plan.overwrite = OverwritePolicy::Overwrite;
-                    let info2 = info.clone();
-                    self.start_job(JobKind::Extract, tr!("Extracting"), move |job| {
-                        engine::extract(&info2, &plan, &job)
-                    });
+            PasswordRequest::Unlock(then) => {
+                let good = match &self.archive {
+                    Some(info) => crate::engine::recover::verify(info, &dlg.value),
+                    None => true,
+                };
+                if good {
+                    self.dialogs.password = None;
+                    self.remember_password(Some(dlg.value.clone()));
+                    self.after_unlock(then.clone());
+                } else if let Some(d) = self.dialogs.password.as_mut() {
+                    d.error = Some(tr!("The password is incorrect.").into());
                 }
             }
             PasswordRequest::Master => {
@@ -2101,27 +2212,60 @@ impl App {
         }
     }
 
-    /// Extract one entry into the temp folder and return its path.
-    pub fn extract_to_temp(&mut self, name: &str) -> Option<PathBuf> {
-        let info = self.archive.clone()?;
-        let entry = info.find(name)?;
-        match engine::read_entry(&info, name) {
-            Ok(bytes) => {
-                let dir = self.settings.temp_path();
-                let _ = std::fs::create_dir_all(&dir);
-                let out = dir.join(entry.base_name());
-                match std::fs::write(&out, bytes) {
-                    Ok(()) => Some(out),
-                    Err(e) => {
-                        self.toast(&trf!("Cannot write a temporary file: {}", e), true);
-                        None
-                    }
-                }
-            }
-            Err(e) => {
-                self.toast(&e.ui_text(), true);
-                None
-            }
+    /// Unpack one entry to a temp folder of its own, then open it.
+    pub fn open_entry(&mut self, name: &str, then: TempUse) {
+        let Some(info) = self.archive.clone() else { return };
+        let Some(entry) = info.find(name) else { return };
+        if self.busy() {
+            self.toast(tr!("Please wait for the current operation"), true);
+            return;
+        }
+        if self.needs_password(std::iter::once(entry.encrypted)) {
+            self.ask_unlock(AfterUnlock::OpenEntry(name.to_string(), then));
+            return;
+        }
+        let temp = self.settings.temp_path();
+        let dest = crate::dragout::open_dir(&temp);
+        let Some(out) = engine::destination(&dest, name, true) else { return };
+        let plan = ExtractPlan {
+            dest,
+            all: false,
+            names: HashSet::from([name.to_string()]),
+            overwrite: OverwritePolicy::Overwrite,
+            flat: true,
+            password: info.ctx.password.clone(),
+            delete_after: false,
+        };
+        self.temp_open = Some((out, then));
+        self.start_job(JobKind::OpenEntry, tr!("Extracting"), move |job| engine::extract(&info, &plan, &job));
+    }
+
+    /// The entry that `open_entry` unpacks to `out`.
+    fn entry_of_temp(&self, out: &Path) -> Option<String> {
+        let dir = out.parent()?;
+        let info = self.archive.as_ref()?;
+        let mut names = info.entries.iter().filter(|e| !e.is_dir).map(|e| &e.name);
+        names.find(|n| engine::destination(dir, n, true).as_deref() == Some(out)).cloned()
+    }
+
+    fn use_temp_file(&mut self, out: PathBuf, then: TempUse, stats: &Stats) {
+        if !out.is_file() {
+            let why = stats.warnings.first().map_or_else(String::new, |w| crate::error::ui_message(w));
+            self.toast(&trf!("Cannot open the file: {}", why), true);
+            return;
+        }
+        if then == TempUse::Nested {
+            self.nested_home = Some((out.clone(), self.home_dir()));
+            self.open_archive(out);
+            return;
+        }
+        let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let runs = matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com" | "msi" | "ps1" | "vbs" | "scr");
+        if runs && self.settings.ask_before_open_executable {
+            self.toast(tr!("This is an executable file and was extracted, not run"), false);
+            let _ = std::process::Command::new("explorer").arg(format!("/select,{}", out.display())).spawn();
+        } else if let Err(e) = open_in_explorer(&out) {
+            self.toast(&trf!("Cannot open the file: {}", e), true);
         }
     }
 
@@ -2161,28 +2305,12 @@ impl App {
     }
 
     pub fn open_entry_external(&mut self, name: &str) {
-        let is_exe = matches!(
-            name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
-            "exe" | "bat" | "cmd" | "com" | "msi" | "ps1" | "vbs" | "scr"
-        );
-        let Some(out) = self.extract_to_temp(name) else { return };
-        if is_exe && self.settings.ask_before_open_executable {
-            self.toast(tr!("This is an executable file and was extracted, not run"), false);
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", out.display()))
-                .spawn();
-        } else if is_exe {
-            let _ = std::process::Command::new(&out).spawn();
-        } else if let Err(e) = open_in_explorer(&out) {
-            self.toast(&trf!("Cannot open the file: {}", e), true);
-        }
+        self.open_entry(name, TempUse::External);
     }
 
     /// Open an archive stored inside the current archive.
     pub fn open_nested(&mut self, name: &str) {
-        if let Some(out) = self.extract_to_temp(name) {
-            self.open_archive(out);
-        }
+        self.open_entry(name, TempUse::Nested);
     }
 
     /// Double-click / Enter on a file row.
@@ -2252,7 +2380,7 @@ impl App {
         }
         // Dropping onto the window: open the archive when it is an archive.
         let first = &paths[0];
-        if paths.len() == 1 && Format::detect(first) != Format::Unsupported && first.is_file() {
+        if paths.len() == 1 && crate::format::opens_as_archive(first) {
             self.open_archive(first.clone());
         } else {
             self.dialogs.drop = Some(DropDlg {
@@ -2340,6 +2468,7 @@ impl eframe::App for App {
         self.ui_create_dialog(ctx);
         self.ui_password_dialog(ctx);
         self.ui_duplicate_dialog(ctx);
+        self.ui_problems_dialog(ctx);
         self.ui_rename_dialog(ctx);
         self.ui_drop_dialog(ctx);
         self.ui_passman_dialog(ctx);
@@ -2426,6 +2555,9 @@ impl Dialogs {
             n += 1;
         }
         if self.duplicate.is_some() {
+            n += 1;
+        }
+        if self.problems.is_some() {
             n += 1;
         }
         if self.drop.is_some() {
@@ -2532,6 +2664,8 @@ impl App {
             d.password = None;
         } else if d.duplicate.is_some() {
             d.duplicate = None;
+        } else if d.problems.is_some() {
+            d.problems = None;
         } else if d.drop.is_some() {
             d.drop = None;
         } else if d.rename.is_some() {
@@ -2568,29 +2702,14 @@ impl App {
 // Small OS helpers
 // ---------------------------------------------------------------------------
 
+/// Name of the folder "Extract to a folder" makes for an archive.
 pub fn single_stem(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "archive".into());
-    // Strip a known archive extension ("a.tar.gz" -> "a").
-    let mut stem = name;
-    for _ in 0..2 {
-        if let Some(dot) = stem.rfind('.') {
-            let ext = stem[dot + 1..].to_ascii_lowercase();
-            if matches!(
-                ext.as_str(),
-                "zip" | "zipx" | "7z" | "rar" | "tar" | "tgz" | "tbz" | "tbz2" | "gz" | "bz2"
-                    | "xz" | "txz" | "zst" | "tzst" | "lzh" | "lha" | "cab" | "iso" | "alz"
-                    | "egg" | "zpaq" | "001" | "exe"
-            ) {
-                stem.truncate(dot);
-                continue;
-            }
-        }
-        break;
-    }
-    stem
+    crate::format::folder_name(path)
+}
+
+/// Whether an error message (always English here) asks for a password.
+fn is_password_message(msg: &str) -> bool {
+    msg == crate::error::NEED_PASSWORD || msg == SzError::Password.to_string()
 }
 
 pub fn desktop_dir() -> Option<PathBuf> {

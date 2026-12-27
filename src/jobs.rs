@@ -66,9 +66,10 @@ pub fn spawn_create(plan: CreatePlan, inputs: Vec<InputFile>) -> Arc<Progress> {
     spawn(tr!("Archiving"), move |job| {
         let stats = crate::engine::create(&plan, &inputs, &job)?;
         if plan.test_after {
-            let ctx = crate::engine::ReadCtx::default();
-            if let Ok(fresh) = crate::engine::open(&target, &ctx) {
-                let _ = crate::engine::test(&fresh, &job)?;
+            let ctx = crate::engine::ReadCtx { password: plan.password.clone(), ..Default::default() };
+            let fresh = crate::engine::open(&target, &ctx)?;
+            if let Some(bad) = crate::engine::test(&fresh, &job)?.warnings.into_iter().next() {
+                return Err(SzError::Broken(bad));
             }
         }
         Ok(stats)

@@ -12,6 +12,7 @@ executable stay outside the repository.
 | `encrypted.zpaq` | `zpaq a encrypted.zpaq data -m1 -key secret` | encrypted archives are reported as unsupported |
 | `streaming.zpaq` (optional) | `zpaq a streaming.zpaq data -method s1.0` | streaming format, stored |
 | `streaming_cm.zpaq` (optional) | `zpaq a streaming_cm.zpaq data -method s1.0c0.0.255` | streaming format, modeled |
+| `endless1.zpaq`, `endless2.zpaq` | `m1.zpaq` and `m4.zpaq` with a few random bytes changed | the program inside never ends (found by damaging archives at random) |
 
 Dates are set before archiving so the tests can check them: everything in
 `data/` is dated 2021-03-04 05:06:07 UTC; in `versions.zpaq`, version 1 is

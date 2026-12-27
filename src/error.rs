@@ -4,6 +4,9 @@ use std::fmt;
 
 use crate::{tr, trf};
 
+/// The message when an encrypted archive is read without a password.
+pub const NEED_PASSWORD: &str = "Password is needed";
+
 #[derive(Debug)]
 pub enum SzError {
     Io(std::io::Error),
@@ -52,6 +55,9 @@ pub fn ui_message(msg: &str) -> String {
     if msg == "The password is incorrect." {
         return tr!("The password is incorrect.").to_string();
     }
+    if msg == NEED_PASSWORD {
+        return tr!("Password is needed").to_string();
+    }
     if msg == "Cancelled" {
         return tr!("Cancelled").to_string();
     }
@@ -91,14 +97,26 @@ impl From<zip::result::ZipError> for SzError {
 
 impl From<sevenz_rust2::Error> for SzError {
     fn from(e: sevenz_rust2::Error) -> Self {
+        use sevenz_rust2::Error as S;
         match e {
-            sevenz_rust2::Error::Io(io, _) => SzError::Io(io),
-            sevenz_rust2::Error::PasswordRequired => SzError::Password,
-            sevenz_rust2::Error::ChecksumVerificationFailed => {
-                SzError::Broken("CRC mismatch".into())
+            S::Io(io, _) => SzError::Io(io),
+            S::PasswordRequired => SzError::Format(NEED_PASSWORD.into()),
+            S::MaybeBadPassword(_) => SzError::Password,
+            S::ChecksumVerificationFailed => SzError::Broken("CRC mismatch".into()),
+            S::NextHeaderCrcMismatch => {
+                SzError::Broken("the list of files is damaged, the download may be incomplete".into())
             }
-            sevenz_rust2::Error::UnsupportedCompressionMethod(m) => SzError::Unsupported(m),
-            other => SzError::Format(other.to_string()),
+            S::BadSignature(_) => SzError::Broken("this is not a 7z archive".into()),
+            S::UnsupportedCompressionMethod(m) => SzError::Unsupported(m),
+            S::Unsupported(m) => SzError::Unsupported(m.into()),
+            S::MaxMemLimited { .. } => {
+                SzError::Unsupported("there is not enough memory to unpack this archive".into())
+            }
+            S::Other(m) if m.contains("out of range") => {
+                SzError::Broken("the archive is incomplete, the download may have been cut off".into())
+            }
+            S::Other(m) => SzError::Broken(m.into()),
+            other => SzError::Broken(other.to_string()),
         }
     }
 }

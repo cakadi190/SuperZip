@@ -295,8 +295,21 @@ impl Zpaql {
     fn run(&mut self, input: u32) -> Result<()> {
         self.pc = self.hbegin;
         self.a = input;
-        while self.execute()? {}
-        Ok(())
+        // A damaged program may never end. Real ones go over their memory a
+        // few times at most, at the end of a block.
+        let memory = (self.m.len() + self.h.len() * 4) as u64;
+        let most_out = self.out.len() + 4 * memory as usize + (64 << 20);
+        for _ in 0..=(memory * 128) >> 16 {
+            for _ in 0..1 << 16 {
+                if !self.execute()? {
+                    return Ok(());
+                }
+            }
+            if self.out.len() > most_out {
+                break;
+            }
+        }
+        Err(broken("ZPAQL execution error"))
     }
 
     #[inline]

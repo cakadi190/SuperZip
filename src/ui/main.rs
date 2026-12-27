@@ -12,7 +12,6 @@ use super::{ellipsize, hover_fill, paint_grid_glyph, paint_type_chip};
 use crate::app::{single_stem, summary_line, App, Lightbox, ListRow, PreviewState};
 use crate::preview::{classify, Kind};
 use crate::engine::text::CODEPAGES;
-use crate::format::Format;
 use crate::model::{format_crc, format_datetime, format_size, Entry, SortKey};
 use crate::settings::{Accent, ListViewMode, ThemeMode, ToolbarSize};
 use crate::{tk, tr, trf};
@@ -3015,6 +3014,7 @@ impl App {
             PvAction::Lightbox => self.lightbox = Some(Lightbox::default()),
             PvAction::OpenExternal(n) => self.open_entry_external(&n),
             PvAction::OpenNested(n) => self.open_nested(&n),
+            PvAction::Unlock => self.ask_unlock(crate::app::AfterUnlock::Nothing),
             PvAction::Navigate(dir) => self.navigate(dir),
             PvAction::Extract => self.open_extract_dialog(false),
             PvAction::OpenLink(url) => {
@@ -3293,7 +3293,8 @@ impl App {
             }
             PreviewState::External | PreviewState::TooLarge | PreviewState::Error(_) => {
                 let (headline, sub, primary): (&str, String, Option<(&str, PvAction)>) = match (&prev.state, kind) {
-                    (PreviewState::Error(e), _) => (tr!("Can't preview this file"), e.clone(), Some((tr!("Open with default app"), PvAction::OpenExternal(name.to_string())))),
+                    (PreviewState::Error(e), _) if e == crate::error::NEED_PASSWORD => (tr!("The archive is encrypted"), tr!("Enter the password to see this file.").into(), Some((tr!("Enter Password"), PvAction::Unlock))),
+                    (PreviewState::Error(e), _) => (tr!("Can't preview this file"), crate::error::ui_message(e), Some((tr!("Open with default app"), PvAction::OpenExternal(name.to_string())))),
                     (PreviewState::TooLarge, _) => (tr!("Too large to preview"), tr!("Open it in its own app instead.").into(), Some((tr!("Open with default app"), PvAction::OpenExternal(name.to_string())))),
                     (_, Kind::Video) => (tr!("Video"), tr!("Plays in your default video player.").into(), Some((tr!("▶  Play video"), PvAction::OpenExternal(name.to_string())))),
                     (_, Kind::Archive) => (tr!("Archive inside an archive"), tr!("Open it right here in SuperZip.").into(), Some((tr!("Open archive"), PvAction::OpenNested(name.to_string())))),
@@ -3849,6 +3850,18 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_millis(if animating { 0 } else { 33 }));
     }
 
+    /// Whether the file being dragged over is an archive; `false` until a
+    /// thread has looked into it.
+    fn probe_drop(&mut self, path: &std::path::Path) -> bool {
+        if self.drop_probe.as_ref().is_none_or(|(p, _)| p != path) {
+            let answer = std::sync::Arc::new(std::sync::OnceLock::new());
+            let (slot, file) = (answer.clone(), path.to_path_buf());
+            std::thread::spawn(move || slot.set(crate::format::opens_as_archive(&file)));
+            self.drop_probe = Some((path.to_path_buf(), answer));
+        }
+        self.drop_probe.as_ref().is_some_and(|(_, answer)| answer.get() == Some(&true))
+    }
+
     /// Full-window drop target shown while files are dragged over SuperZip.
     pub fn ui_drop_overlay(&mut self, ctx: &egui::Context) {
         let show = self.drag_hover && self.job.is_none();
@@ -3860,9 +3873,7 @@ impl App {
         let hovered: Vec<PathBuf> = ctx.input(|i| {
             i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect()
         });
-        let single_archive = hovered.len() == 1
-            && Format::detect(&hovered[0]) != Format::Unsupported
-            && hovered[0].is_file();
+        let single_archive = hovered.len() == 1 && self.probe_drop(&hovered[0]);
         let (title, subtitle, icon) = if single_archive {
             let name = hovered[0]
                 .file_name()
@@ -4039,7 +4050,7 @@ impl App {
         // Glide toward the real value instead of stepping.
         let fraction = anim::value_t(ctx, egui::Id::new("progress_fraction"), raw_fraction, 0.35);
         let icon = match self.job_kind {
-            crate::app::JobKind::Extract => super::icons::Icon::Extract,
+            crate::app::JobKind::Extract | crate::app::JobKind::OpenEntry => super::icons::Icon::Extract,
             crate::app::JobKind::Create | crate::app::JobKind::Update => super::icons::Icon::Archive,
             crate::app::JobKind::Test | crate::app::JobKind::Repair => super::icons::Icon::Test,
             crate::app::JobKind::Recover => super::icons::Icon::Lock,
@@ -4178,6 +4189,8 @@ enum PvAction {
     OpenNested(String),
     Navigate(String),
     Extract,
+    /// Ask for the password this file needs.
+    Unlock,
     /// A link in a text or Markdown preview.
     OpenLink(String),
 }
