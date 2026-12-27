@@ -84,7 +84,7 @@ can choose file associations, the context menu, a desktop shortcut and adding
 For a silent install:
 
 ```powershell
-.\SuperZip-Setup-1.1.0.exe --silent
+.\SuperZip-Setup-1.2.0.exe --silent
 ```
 
 Silent install options: `--dir <folder>`, `--desktop`, `--no-associate`,
@@ -110,8 +110,8 @@ Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/wo
 Bump `version` in `Cargo.toml`, commit, then push a matching tag:
 
 ```powershell
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
 The workflow runs the tests, builds `SuperZip-Setup-<version>.exe` and a
