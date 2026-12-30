@@ -1,3 +1,5 @@
+![SuperZip: a fast, native archive manager for Windows, written in Rust. A zipper opens to let files out.](docs/img/hero.png)
+
 # SuperZip
 
 A fast, native archive manager for Windows, written in Rust. One small
@@ -12,14 +14,6 @@ and a scriptable command-line tool.
 ![SuperZip in the dark theme, previewing a Markdown file inside a ZIP](docs/img/main-dark.png)
 
 ![Extra large icons with image thumbnails, light theme](docs/img/grid-light.png)
-
-| Extract | New archive |
-| --- | --- |
-| ![Extract dialog](docs/img/extract.png) | ![New archive dialog](docs/img/new-archive.png) |
-
-| Settings | Encrypted archives |
-| --- | --- |
-| ![Settings](docs/img/settings.png) | ![Password prompt for an AES-256 7z archive](docs/img/password-prompt.png) |
 
 ---
 
