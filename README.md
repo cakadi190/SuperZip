@@ -110,6 +110,8 @@ git push origin v1.2.0
 
 The workflow runs the tests, builds `SuperZip-Setup-<version>.exe` and a
 portable zip, and publishes them with SHA-256 checksums as a GitHub Release.
+A second job builds the DEB and AppImage on Ubuntu 22.04 and adds them to the
+same release.
 The release fails if the tag doesn't match the version in `Cargo.toml`.
 
 ## Linux
