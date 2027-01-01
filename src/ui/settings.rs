@@ -141,7 +141,7 @@ fn nav_item(ui: &mut Ui, p: &Palette, name: &str, icon: Icon, selected: bool) ->
     }
     let fg = anim::lerp_color(anim::lerp_color(p.text_muted, p.text, h), p.accent, s);
     let ir = egui::Rect::from_center_size(egui::pos2(rect.min.x + 22.0, rect.center().y), Vec2::splat(16.0));
-    super::icons::paint(ui, ir, icon, fg, p.surface, 1.4);
+    super::icons::paint(ui, ir, icon, fg);
     ui.painter().text(
         egui::pos2(rect.min.x + 40.0, rect.center().y),
         egui::Align2::LEFT_CENTER,

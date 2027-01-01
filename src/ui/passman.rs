@@ -220,7 +220,7 @@ impl App {
                                     let bt = super::hover_fill(ui, r, br.id.with("hov"), br.hovered(), 6, p.hover);
                                     let base = anim::lerp_color(p.text_faint, if danger { p.danger } else { p.text }, bt);
                                     let alpha = 0.55 + 0.45 * t.max(bt);
-                                    super::icons::paint(ui, r.shrink(6.0), icon, anim::with_alpha(base, alpha), p.surface, 1.4);
+                                    super::icons::paint(ui, r.shrink(6.0), icon, anim::with_alpha(base, alpha));
                                     if br.clicked() {
                                         if danger {
                                             remove = Some(i);

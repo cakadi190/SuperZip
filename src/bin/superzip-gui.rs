@@ -33,7 +33,9 @@ fn main() -> eframe::Result<()> {
             settings.window_size[1].max(600.0),
         ])
         .with_min_inner_size([860.0, 540.0])
-        .with_icon(icon);
+        .with_icon(icon)
+        // SuperZip draws its own title bar (ui::titlebar).
+        .with_decorations(false);
     if settings.window_maximized {
         viewport = viewport.with_maximized(true);
     }

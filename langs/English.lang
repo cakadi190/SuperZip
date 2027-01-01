@@ -9,6 +9,20 @@
 @locale = en
 @direction = ltr
 
+; ---- src/ui/commandbar.rs ----
+Preview pane = Preview pane
+Refresh = Refresh
+Open = Open
+Extract = Extract
+New = New
+Add = Add
+Rename = Rename
+Delete = Delete
+Test = Test
+Find = Find
+More = More
+Columns = Columns
+
 ; ---- src/ui/dialogs.rs ----
 No split = No split
 {} · {} item(s) · {} = {} · {} item(s) · {}
@@ -26,7 +40,6 @@ If a file already exists = If a file already exists
 Password = Password
 Needed for encrypted files = Needed for encrypted files
 Remember these settings = Remember these settings
-Extract = Extract
 Cancel = Cancel
 Select the destination folder = Select the destination folder
 {} file(s) · {} = {} file(s) · {}
@@ -93,7 +106,6 @@ Compress the dropped items = Compress the dropped items
 Add them to the archive that is open now = Add them to the archive that is open now
 Open a ZIP, 7z or TAR archive first = Open a ZIP, 7z or TAR archive first
 Add to the current archive = Add to the current archive
-Rename = Rename
 New name = New name
 Archive Comment = Archive Comment
 Only ZIP archives can store a comment. = Only ZIP archives can store a comment.
@@ -203,7 +215,6 @@ Preview Pane = Preview Pane
 Status Bar = Status Bar
 Toolbar = Toolbar
 File List = File List
-Columns = Columns
 Show gridlines = Show gridlines
 Full row select = Full row select
 Single-click to open an item = Single-click to open an item
@@ -221,15 +232,6 @@ Check malware before extraction (AMSI) = Check malware before extraction (AMSI)
 Export Settings… = Export Settings…
 About SuperZip = About SuperZip
 Open Config Folder = Open Config Folder
-Open = Open
-New = New
-Add = Add
-Delete = Delete
-Test = Test
-Find = Find
-Refresh = Refresh
-Refresh (Ctrl+R) = Refresh (Ctrl+R)
-Preview pane = Preview pane
 Navigation pane = Navigation pane
 Status bar = Status bar
 Image thumbnails = Image thumbnails
@@ -527,6 +529,11 @@ Translation files use the .lang format. Put new or corrected ones in the langs f
 Open the langs folder = Open the langs folder
 Save the English.lang template = Save the English.lang template
 
+; ---- src/ui/titlebar.rs ----
+Minimize = Minimize
+Maximize = Maximize
+Restore = Restore
+
 ; ---- src/amsi.rs ----
 No malware detected = No malware detected
 Malware detected = Malware detected
@@ -638,6 +645,7 @@ This file is too large to preview = This file is too large to preview
 
 ; ---- src/settings.rs ----
 Follow Windows = Follow Windows
+Follow system = Follow system
 Light = Light
 Dark = Dark
 Blue = Blue

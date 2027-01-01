@@ -1,12 +1,14 @@
 //! Shared UI helpers: colour tokens, glyphs, dialogs and small controls.
 
 pub mod anim;
+pub mod commandbar;
 pub mod dialogs;
 pub mod icons;
 pub mod main;
 pub mod markdown;
 pub mod passman;
 pub mod settings;
+pub mod titlebar;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, Stroke, Ui, Vec2,
@@ -451,46 +453,6 @@ pub fn hover_fill(ui: &Ui, rect: Rect, id: egui::Id, hovered: bool, radius: u8, 
     t
 }
 
-/// Flat toolbar button: vector glyph above (or beside) a label.
-pub fn tool_button(ui: &mut Ui, p: &Palette, icon: icons::Icon, label: &str, large: bool) -> Response {
-    let size = if large {
-        Vec2::new(68.0, 52.0)
-    } else {
-        Vec2::new(34.0, 30.0)
-    };
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    let t = hover_fill(ui, rect, resp.id.with("hov"), resp.hovered(), 8, p.hover);
-    let color = anim::lerp_color(p.text_muted, p.accent, t);
-    let pt = anim::hover_t_with(ui.ctx(), resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
-    let press = 1.0 - 0.14 * pt;
-    let icon_size = if large { 20.0 } else { 16.0 } * press;
-    // The glyph floats up a touch on hover.
-    let lift = anim::slide(1.5) * t;
-    let icon_rect = if large {
-        Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.min.y + 19.0 - lift),
-            Vec2::splat(icon_size),
-        )
-    } else {
-        Rect::from_center_size(rect.center(), Vec2::splat(icon_size))
-    };
-    icons::paint(ui, icon_rect, icon, color, p.bg, 1.5);
-    if large {
-        ui.painter().text(
-            Pos2::new(rect.center().x, rect.max.y - 12.0),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(10.0),
-            anim::lerp_color(p.text_muted, p.text, t),
-        );
-    }
-    focus_ring(ui, &resp, rect);
-    resp.on_hover_text(label)
-}
-
 /// Toolbar dropdown trigger: icon, label and a chevron that flips while the
 /// attached popup is open.
 pub fn dropdown_button(ui: &mut Ui, p: &Palette, icon: icons::Icon, label: &str, id: &str) -> Response {
@@ -502,7 +464,7 @@ pub fn dropdown_button(ui: &mut Ui, p: &Palette, icon: icons::Icon, label: &str,
     let press = if resp.is_pointer_button_down_on() { 0.92 } else { 1.0 };
     let c = anim::lerp_color(p.text_muted, p.text, t);
     let icon_rect = Rect::from_center_size(Pos2::new(rect.min.x + 18.0, rect.center().y), Vec2::splat(16.0 * press));
-    icons::paint(ui, icon_rect, icon, anim::lerp_color(c, p.accent, t), p.bg, 1.4);
+    icons::paint(ui, icon_rect, icon, anim::lerp_color(c, p.accent, t));
     ui.painter().text(Pos2::new(rect.min.x + 32.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.5), c);
     icons::paint_rotated(
         ui.painter(),
@@ -754,8 +716,6 @@ fn menu_row_impl(
                         Rect::from_center_size(mark_c, Vec2::splat(12.0 * (0.6 + 0.4 * mt))),
                         icons::Icon::Check,
                         anim::with_alpha(accent, alpha * mt),
-                        Color32::TRANSPARENT,
-                        1.4,
                     );
                 }
             }
@@ -770,8 +730,6 @@ fn menu_row_impl(
             Rect::from_center_size(Pos2::new(x(36.0 + lift), rect.center().y), Vec2::splat(16.0)),
             icon,
             anim::with_alpha(anim::lerp_color(muted, accent, t), alpha),
-            Color32::TRANSPARENT,
-            1.4,
         );
     }
     ui.painter().text(Pos2::new(x(56.0), rect.center().y), start_align, text, font, fg);
@@ -782,8 +740,6 @@ fn menu_row_impl(
             Rect::from_center_size(Pos2::new(x(width - 14.0 + anim::slide(1.5) * t), rect.center().y), Vec2::splat(10.0)),
             chevron,
             anim::with_alpha(muted, alpha),
-            Color32::TRANSPARENT,
-            1.3,
         );
     }
     if !shortcut.is_empty() {
@@ -902,8 +858,6 @@ pub fn check(ui: &mut Ui, value: &mut bool, text: impl Into<egui::WidgetText>) -
             Rect::from_center_size(bx.center(), Vec2::splat(13.0 * (0.5 + 0.5 * ct))),
             icons::Icon::Check,
             anim::with_alpha(readable_on(accent), ct),
-            Color32::TRANSPARENT,
-            1.8,
         );
     }
     let text_pos = Pos2::new(bx.max.x + gap, rect.center().y - galley.size().y * 0.5);
@@ -926,10 +880,10 @@ pub fn expand_button(ui: &mut Ui, p: &Palette, label: &str, expanded: bool) -> b
     let open_t = anim::hover_t_with(ui.ctx(), resp.id.with("open"), expanded, anim::NORMAL);
     let caret_color = anim::lerp_color(p.text_muted, p.accent, t);
     if open_t < 1.0 {
-        icons::paint(ui, caret, icons::Icon::ChevronRight, anim::with_alpha(caret_color, 1.0 - open_t), p.surface, 1.3);
+        icons::paint(ui, caret, icons::Icon::ChevronRight, anim::with_alpha(caret_color, 1.0 - open_t));
     }
     if open_t > 0.0 {
-        icons::paint(ui, caret, icons::Icon::ChevronDown, anim::with_alpha(caret_color, open_t), p.surface, 1.3);
+        icons::paint(ui, caret, icons::Icon::ChevronDown, anim::with_alpha(caret_color, open_t));
     }
     ui.painter().text(
         Pos2::new(rect.min.x + 22.0, rect.center().y),
@@ -1111,7 +1065,7 @@ pub fn dialog_with<R>(
     // Entrance: the backdrop fades while the card rises into place.
     let appear = anim::appear_t(ctx, egui::Id::new((id, "appear")), anim::NORMAL);
     // Dim the background and swallow interaction.
-    let screen = ctx.content_rect();
+    let screen = titlebar::body_rect(ctx);
     egui::Area::new(egui::Id::new((id, "dim")))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
@@ -1291,7 +1245,7 @@ fn dialog_header(ui: &mut Ui, p: &Palette, title: &str, head: &DialogHead, width
             CornerRadius::same(9),
             anim::with_alpha(tint, if p.dark { 0.16 } else { 0.10 }),
         );
-        icons::paint(ui, tile.shrink(8.0), icon, tint, p.surface, 1.6);
+        icons::paint(ui, tile.shrink(8.0), icon, tint);
         x = rect.min.x + DLG_PAD + 34.0 + 12.0;
     }
     let close_ltr = Rect::from_center_size(
@@ -1333,8 +1287,6 @@ fn dialog_header(ui: &mut Ui, p: &Palette, title: &str, head: &DialogHead, width
         close.shrink(8.0),
         icons::Icon::Close,
         anim::lerp_color(p.text_muted, p.text, t),
-        p.surface,
-        1.5,
     );
     resp.clicked()
 }
@@ -1944,7 +1896,7 @@ pub fn pane_icon_button(ui: &mut Ui, p: &Palette, icon: icons::Icon, tip: &str, 
     } else {
         (icon, anim::lerp_color(p.text_muted, p.text, h))
     };
-    icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(13.0)), glyph, fg, p.surface, 1.4);
+    icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(13.0)), glyph, fg);
     focus_ring(ui, &resp, rect);
     let clicked = resp
         .on_hover_text(if showing { tr!("Copied") } else { tip })
@@ -1970,7 +1922,7 @@ pub fn notice(ui: &mut Ui, p: &Palette, tone: Tone, text: &str) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                icons::paint(ui, r, icons::Icon::Info, tint, p.surface, 1.4);
+                icons::paint(ui, r, icons::Icon::Info, tint);
                 if rtl() {
                     ui.vertical(|ui| para(ui, text, 12.5, p.text));
                 } else {

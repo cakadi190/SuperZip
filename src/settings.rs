@@ -16,7 +16,10 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub fn label(&self) -> &'static str {
         match self {
+            #[cfg(windows)]
             ThemeMode::System => crate::tk!("Follow Windows"),
+            #[cfg(not(windows))]
+            ThemeMode::System => crate::tk!("Follow system"),
             ThemeMode::Light => crate::tk!("Light"),
             ThemeMode::Dark => crate::tk!("Dark"),
         }
@@ -406,7 +409,7 @@ impl Default for Settings {
             accent: Accent::Blue,
             font_scale: 1.0,
             density: Density::Comfortable,
-            use_system_font: true,
+            use_system_font: false,
             motion: Motion::Full,
 
             list_view: ListViewMode::Details,
@@ -565,7 +568,7 @@ impl Settings {
         if self.use_temp_dir && !self.temp_dir.is_empty() {
             PathBuf::from(&self.temp_dir)
         } else {
-            std::env::temp_dir().join("SuperZip")
+            default_temp_dir()
         }
     }
 
@@ -622,6 +625,24 @@ pub fn parse_size(text: &str) -> Option<u64> {
         return None;
     }
     Some((n * mult as f64) as u64)
+}
+
+#[cfg(windows)]
+fn default_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("SuperZip")
+}
+
+/// Not under `/tmp`: every user shares it, so another one could create the
+/// folder first and read, or redirect, the files previewed from an archive.
+#[cfg(not(windows))]
+fn default_temp_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SuperZip")
+        .join("tmp")
 }
 
 #[cfg(test)]

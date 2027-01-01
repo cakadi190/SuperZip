@@ -132,7 +132,7 @@ AppImage also runs the command line tool: `SuperZip-*.AppImage --cli l file.7z`.
 
 Not available on Linux: self-extracting `.exe` creation, the file manager
 context menu, dragging files out of the window, system file icons, the
-antimalware scan, and following the system light/dark theme.
+and the antimalware scan.
 
 ## Keyboard shortcuts
 

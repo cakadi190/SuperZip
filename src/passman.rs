@@ -103,7 +103,7 @@ impl Vault {
             }
         };
         let tmp = dir.join("passwords.dat.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
+        if write_private(&tmp, &bytes).is_ok() {
             let _ = std::fs::rename(&tmp, Self::path());
         }
     }
@@ -129,6 +129,19 @@ fn derive_key(password: &str, salt: &[u8]) -> Option<[u8; 32]> {
         .hash_password_into(password.as_bytes(), salt, &mut key)
         .ok()?;
     Some(key)
+}
+
+/// Write a file only this user can read: without a master password the vault
+/// holds passwords as plain text.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // A leftover would keep its old permissions.
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]

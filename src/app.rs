@@ -2417,6 +2417,7 @@ impl eframe::App for App {
                 }
             }
             crate::platform::apply_title_bar(self.palette.title_bar(self.dark));
+            crate::platform::watch_system_theme(ctx);
         }
         let _ = frame;
         self.poll_job(ctx);
@@ -2491,6 +2492,7 @@ impl eframe::App for App {
         self.ui_lightbox(ctx);
         self.ui_progress_overlay(ctx);
         self.ui_drop_overlay(ctx);
+        crate::ui::titlebar::resize_handles(ctx);
 
         // ---- deferred actions ----
         if let Some(cmd) = command {
@@ -2531,12 +2533,17 @@ impl eframe::App for App {
             self.settings.save();
         }
         // Idle means idle: animations, jobs and toasts request their own
-        // repaints; Windows theme changes arrive as winit events.
+        // repaints; Windows theme changes arrive as winit events, Linux ones
+        // from the portal watcher.
         if self.settings.theme_mode == ThemeMode::System {
-            if let Some(t) = ctx.system_theme() {
-                if (t == egui::Theme::Dark) != self.dark {
-                    self.apply_settings(ctx);
-                }
+            if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+                crate::platform::refresh_system_theme(ctx);
+            }
+            let dark = ctx
+                .system_theme()
+                .map_or_else(|| !crate::platform::system_prefers_light(), |t| t == egui::Theme::Dark);
+            if dark != self.dark {
+                self.apply_settings(ctx);
             }
         }
     }
@@ -2546,6 +2553,7 @@ impl eframe::App for App {
         self.settings.sort_ascending = self.sort.ascending;
         self.settings.folders_first = self.sort.folders_first;
         self.settings.save();
+        crate::platform::stop_watching_system_theme();
     }
 }
 

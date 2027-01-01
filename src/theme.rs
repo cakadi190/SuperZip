@@ -320,27 +320,35 @@ fn linux_fonts(locale: &str) -> Vec<(&'static str, u32, &'static [&'static str])
     ]
 }
 
-/// Load fonts: the system icon font (always, for interface icons), Segoe UI
+/// Load fonts: the built-in icon font (always), Segoe UI
 /// when enabled, and fallbacks for other scripts, ordered for the current
 /// interface language. Call again after changing the language.
 pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
     let mut fonts = egui::FontDefinitions::default();
     let load = |path: &str| std::fs::read(path).ok().map(|b| std::sync::Arc::new(egui::FontData::from_owned(b)));
 
-    // Interface icons: Segoe Fluent Icons (Win11) or Segoe MDL2 Assets (Win10).
-    let icon_font = ["C:/Windows/Fonts/SegoeIcons.ttf", "C:/Windows/Fonts/segmdl2.ttf"]
-        .into_iter()
-        .find_map(load);
-    let icons_ready = icon_font.is_some();
-    if let Some(data) = icon_font {
-        fonts.font_data.insert("icons".to_owned(), data);
-        fonts.families.insert(
-            FontFamily::Name(crate::ui::icons::FAMILY.into()),
-            vec!["icons".to_owned()],
-        );
+    // Interface icons: Font Awesome, built in.
+    fonts.font_data.insert(
+        "icons".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(crate::ui::icons::FONT_DATA)),
+    );
+    fonts.families.insert(
+        FontFamily::Name(crate::ui::icons::FAMILY.into()),
+        vec!["icons".to_owned()],
+    );
+
+    // The interface face: Noto Sans, built in so every system looks the same.
+    for (name, bytes) in [
+        ("noto", &include_bytes!("../assets/NotoSans-Regular.ttf")[..]),
+        ("noto-b", &include_bytes!("../assets/NotoSans-Bold.ttf")[..]),
+    ] {
+        fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+    }
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        list.insert(0, "noto".to_owned());
     }
 
-    // Segoe UI as the interface face when "use system font" is on. Either
+    // Segoe UI replaces it when "use system font" is on. Either
     // way it also backs up the default font for scripts that one lacks
     // (Arabic, Hebrew, …), and CJK faces follow so translations and file
     // names in those scripts are readable. The interface language's own CJK
@@ -408,18 +416,15 @@ pub fn install_fonts(ctx: &egui::Context, settings: &Settings) {
             list.extend(extra.iter().map(|s| s.to_string()));
         }
     }
-    // Bold text (Markdown headings, **strong**): Segoe UI Bold when loaded,
-    // otherwise the regular face. Always registered so lookups never fail.
-    let mut bold: Vec<String> = Vec::new();
-    if settings.use_system_font && fonts.font_data.contains_key("segoe-b") {
-        bold.push("segoe-b".to_owned());
-    }
+    // Bold text (Markdown headings, **strong**): the bold cut of the
+    // interface face, then the regular list for scripts it lacks.
+    let system = settings.use_system_font && fonts.font_data.contains_key("segoe-b");
+    let mut bold: Vec<String> = vec![if system { "segoe-b" } else { "noto-b" }.to_owned()];
     if let Some(list) = fonts.families.get(&FontFamily::Proportional) {
         bold.extend(list.iter().filter(|n| n.as_str() != "segoe-b").cloned());
     }
     fonts.families.insert(FontFamily::Name(BOLD_FAMILY.into()), bold);
     ctx.set_fonts(fonts);
-    crate::ui::icons::set_font_ready(icons_ready);
 }
 
 /// App icon, drawn in code (no binary assets in the repo).

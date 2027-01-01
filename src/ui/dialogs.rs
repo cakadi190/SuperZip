@@ -1326,7 +1326,7 @@ fn find_empty_state(ui: &mut egui::Ui, p: &crate::theme::Palette, title: &str, s
     let c = rect.center();
     let ring = egui::Rect::from_center_size(egui::pos2(c.x, c.y - 24.0), Vec2::splat(34.0));
     ui.painter().circle_filled(ring.center(), 17.0, super::anim::with_alpha(p.accent, if p.dark { 0.14 } else { 0.09 }));
-    super::icons::paint(ui, ring.shrink(9.0), Icon::Search, p.accent, p.surface, 1.6);
+    super::icons::paint(ui, ring.shrink(9.0), Icon::Search, p.accent);
     ui.painter().text(
         egui::pos2(c.x, c.y + 10.0),
         egui::Align2::CENTER_CENTER,

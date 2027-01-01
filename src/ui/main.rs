@@ -21,20 +21,26 @@ impl App {
     // Menu bar
     // -------------------------------------------------------------------
 
+    /// The title bar, which also carries the menus (see [`super::titlebar`]).
     pub fn ui_menu_bar(&mut self, ctx: &egui::Context) {
         let p = self.palette.clone();
+        super::titlebar::reserve(ctx);
+        // A dialog owns the input; the window itself can still be moved,
+        // minimised and closed.
+        let modal = self.dialogs.open_count() > 0 || self.confirm.is_some() || self.lightbox.is_some();
         egui::TopBottomPanel::top("menubar")
-            .exact_height(38.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(8, 0)),
-            )
+            .exact_height(super::titlebar::HEIGHT)
+            .frame(egui::Frame::new().fill(p.surface))
+            .show_separator_line(false)
             .show(ctx, |ui| {
- super::dir_root(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(2.0);
-
+                super::dir_root(ui, |ui| {
+                    super::titlebar::drag_area(ui);
+                    ui.with_layout(super::titlebar::row_layout(), |ui| {
+                        ui.add_space(12.0);
+                        let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        super::icons::paint(ui, mark, super::icons::Icon::Archive, p.accent);
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(!modal, |ui| {
                     super::menu_button(ui, &p, "File", |ui| {
                         self.menu_file(ui);
                     });
@@ -54,8 +60,12 @@ impl App {
                         self.menu_help(ui);
                     });
 
-                    ui.with_layout(crate::ui::end_to_start(Align::Center), |ui| {
-                        ui.add_space(4.0);
+                        });
+                        ui.with_layout(super::end_to_start(Align::Center), |ui| {
+                            super::titlebar::caption_buttons(ui, &p);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(!modal, |ui| {
                         // Theme toggle
                         let theme_icon = if self.dark {
                             super::icons::Icon::Sun
@@ -67,7 +77,6 @@ impl App {
                             theme_icon,
                             Vec2::new(26.0, 26.0),
                             p.text_muted,
-                            p.surface,
                             p.hover,
                         );
                         let label = if self.dark { tr!("Switch to light theme") } else { tr!("Switch to dark theme") };
@@ -88,7 +97,6 @@ impl App {
                             super::icons::Icon::Gear,
                             Vec2::new(26.0, 26.0),
                             p.text_muted,
-                            p.surface,
                             p.hover,
                         );
                         gear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("Settings")));
@@ -98,7 +106,7 @@ impl App {
                         // Quick filter
                         {
                             let mut filter = self.filter.clone();
-                            let width = 190.0;
+                            let width = (ui.available_width() - 60.0).clamp(90.0, 190.0);
                             ui.add_sized(
                                 Vec2::new(width, 24.0),
                                 egui::TextEdit::singleline(&mut filter)
@@ -109,11 +117,12 @@ impl App {
                                 self.filter = filter;
                             }
                         }
-                        ui.add_space(2.0);
+                            });
+                            super::titlebar::title_text(ui, &p, &self.title_cache);
+                        });
                     });
-                });
-            })
-});
+                })
+            });
     }
 
     fn menu_file(&mut self, ui: &mut Ui) {
@@ -511,89 +520,8 @@ impl App {
         }
     }
 
-    // -------------------------------------------------------------------
-    // Toolbar
-    // -------------------------------------------------------------------
-
-    pub fn ui_toolbar(&mut self, ctx: &egui::Context) {
-        if self.settings.show_toolbar == ToolbarSize::Hidden {
-            return;
-        }
-        let p = self.palette.clone();
-        let large = self.settings.show_toolbar == ToolbarSize::Large;
-        let height = if large { 60.0 } else { 38.0 };
-        egui::TopBottomPanel::top("toolbar")
-            .exact_height(height)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(egui::Margin::symmetric(8, if large { 4 } else { 4 })),
-            )
-            .show(ctx, |ui| {
- super::dir_root(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    use super::icons::Icon;
-                    use super::tool_button;
-                    if tool_button(ui, &p, Icon::Open, tr!("Open"), large).clicked() {
-                        self.open_archive_dialog();
-                    }
-                    if tool_button(ui, &p, Icon::Extract, tr!("Extract"), large).clicked() {
-                        self.open_extract_dialog(false);
-                    }
-                    if tool_button(ui, &p, Icon::New, tr!("New"), large).clicked() {
-                        self.open_create_dialog(Vec::new());
-                    }
-                    let can_mod = self.can_modify();
-                    let add = tool_button(ui, &p, Icon::Add, tr!("Add"), large);
-                    if add.clicked() && can_mod {
-                        self.add_files_pressed();
-                    }
-                    let del = tool_button(ui, &p, Icon::Delete, tr!("Delete"), large);
-                    if del.clicked() && can_mod {
-                        self.delete_selected();
-                    }
-                    let test = tool_button(ui, &p, Icon::Test, tr!("Test"), large);
-                    if test.clicked() && self.has_archive() {
-                        self.test_archive();
-                    }
-                    let find = tool_button(ui, &p, Icon::Find, tr!("Find"), large);
-                    if find.clicked() {
-                        self.dialogs.find = true;
-                        self.find.active = true;
-                    }
-                    if tool_button(ui, &p, Icon::Columns, tr!("Columns"), large).clicked() {
-                        // Cycle the most useful column sets.
-                        let c = &mut self.settings.columns;
-                        let all_on = c.method && c.crc && c.encryption;
-                        c.method = !all_on;
-                        c.crc = !all_on;
-                        c.encryption = !all_on;
-                    }
-                    ui.with_layout(crate::ui::end_to_start(Align::Center), |ui| {
-                        ui.add_space(2.0);
-                        let refresh = super::icons::icon_button(
-                            ui,
-                            Icon::Refresh,
-                            Vec2::new(30.0, 30.0),
-                            p.text_muted,
-                            p.bg,
-                            p.hover,
-                        );
-                        refresh.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("Refresh")));
-                        if refresh.on_hover_text(tr!("Refresh (Ctrl+R)")).clicked() {
-                            self.reload_after_change();
-                        }
-                        ui.add_space(2.0);
-                        self.view_dropdown(ui, &p);
-                        self.sort_dropdown(ui, &p);
-                    });
-                });
-            })
-});
-    }
-
     /// Explorer-style "View" dropdown: icon sizes, Details, and panes.
-    fn view_dropdown(&mut self, ui: &mut Ui, p: &crate::theme::Palette) {
+    pub(super) fn view_dropdown(&mut self, ui: &mut Ui, p: &crate::theme::Palette) {
         let current = self.settings.list_view;
         let resp = super::dropdown_button(ui, p, view_icon(current), tr!("View"), "view_dd");
         egui::Popup::menu(&resp)
@@ -630,7 +558,7 @@ impl App {
     }
 
     /// "Sort" dropdown: key, direction, folders first.
-    fn sort_dropdown(&mut self, ui: &mut Ui, p: &crate::theme::Palette) {
+    pub(super) fn sort_dropdown(&mut self, ui: &mut Ui, p: &crate::theme::Palette) {
         let resp = super::dropdown_button(ui, p, super::icons::Icon::Sort, tr!("Sort"), "sort_dd");
         egui::Popup::menu(&resp)
             .align(egui::RectAlign::BOTTOM_END)
@@ -693,7 +621,6 @@ impl App {
                     super::icons::Icon::Minus,
                     Vec2::new(20.0, 20.0),
                     p.text_muted,
-                    p.sidebar,
                     p.hover,
                 );
                 if collapse.on_hover_text(tr!("Collapse all")).clicked() {
@@ -947,8 +874,6 @@ impl App {
                 icon_rect,
                 icon,
                 anim::lerp_color(p.text_muted, p.accent, ht),
-                p.sidebar,
-                1.3,
             );
         }
         ui.painter().text(
@@ -1101,8 +1026,6 @@ impl App {
                 Rect::from_center_size(Pos2::new(zone.min.x + 34.0, zone.center().y), Vec2::splat(20.0)),
                 super::icons::Icon::Extract,
                 p.accent,
-                p.surface,
-                1.5,
             );
             ui.painter().text(
                 Pos2::new(zone.min.x + 58.0, zone.center().y - 8.0),
@@ -1297,7 +1220,7 @@ impl App {
                 let pt = anim::hover_t_with(ui.ctx(), resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
                 let et = anim::hover_t_with(ui.ctx(), resp.id.with("en"), enabled, anim::NORMAL);
                 let color = anim::with_alpha(anim::lerp_color(p.text_muted, p.text, ht), 0.35 + 0.65 * et);
-                super::icons::paint(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0 - 1.5 * pt)), icon, color, p.header, 1.4);
+                super::icons::paint(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0 - 1.5 * pt)), icon, color);
                 if resp.on_hover_text(tip).clicked() {
                     match which {
                         0 => self.history_step(true),
@@ -2142,7 +2065,7 @@ impl App {
         p: &crate::theme::Palette,
     ) -> f32 {
         if is_up {
-            super::icons::paint(ui, rect.shrink(rect.width() * 0.15), super::icons::Icon::ArrowUp, p.text_muted, p.surface, 1.4);
+            super::icons::paint(ui, rect.shrink(rect.width() * 0.15), super::icons::Icon::ArrowUp, p.text_muted);
             return rect.max.y;
         }
         if thumbs && !is_dir && classify(ext) == Kind::Image {
@@ -2619,8 +2542,6 @@ impl App {
                 chip,
                 super::icons::Icon::ArrowUp,
                 p.text_faint,
-                p.surface,
-                1.4,
             );
         }
         for col in cols {
@@ -2867,12 +2788,12 @@ impl App {
             ui.label(RichText::new(tr!("COMMENT")).size(10.0).color(p.text_faint).strong());
             ui.with_layout(crate::ui::end_to_start(Align::Center), |ui| {
                 if self.can_modify() {
-                    let edit = super::icons::icon_button(ui, super::icons::Icon::Edit, Vec2::splat(22.0), p.text_muted, p.sidebar, p.hover);
+                    let edit = super::icons::icon_button(ui, super::icons::Icon::Edit, Vec2::splat(22.0), p.text_muted, p.hover);
                     if edit.on_hover_text(tr!("Edit comment")).clicked() {
                         self.open_comment_editor();
                     }
                 }
-                let copy = super::icons::icon_button(ui, super::icons::Icon::Copy, Vec2::splat(22.0), p.text_muted, p.sidebar, p.hover);
+                let copy = super::icons::icon_button(ui, super::icons::Icon::Copy, Vec2::splat(22.0), p.text_muted, p.hover);
                 if copy.on_hover_text(tr!("Copy comment")).clicked() {
                     ui.ctx().copy_text(text.to_string());
                     self.toast(tr!("Comment copied"), false);
@@ -2936,7 +2857,7 @@ impl App {
                 let close = Rect::from_center_size(Pos2::new(super::x_end(head, 20.0), head.center().y), Vec2::splat(26.0));
                 let close_resp = ui.interact(close, egui::Id::new("pv_close"), Sense::click());
                 let ct = hover_fill(ui, close, close_resp.id.with("hov"), close_resp.hovered(), 6, p.hover);
-                super::icons::paint(ui, close.shrink(7.0), super::icons::Icon::Close, anim::lerp_color(p.text_muted, p.text, ct), p.surface_alt, 1.4);
+                super::icons::paint(ui, close.shrink(7.0), super::icons::Icon::Close, anim::lerp_color(p.text_muted, p.text, ct));
                 if close_resp.on_hover_text(tr!("Close preview (Space)")).clicked() {
                     action = PvAction::Close;
                 }
@@ -3412,7 +3333,7 @@ impl App {
                 let muted = self.audio.volume <= 0.001;
                 let icon = if muted { super::icons::Icon::Mute } else { super::icons::Icon::Volume };
                 let tip = if muted { tr!("Unmute") } else { tr!("Mute") };
-                let sp = super::icons::icon_button(ui, icon, Vec2::splat(28.0), p.text_muted, p.surface_alt, p.hover);
+                let sp = super::icons::icon_button(ui, icon, Vec2::splat(28.0), p.text_muted, p.hover);
                 if sp.on_hover_text(tip).clicked() {
                     let saved_id = egui::Id::new("volume_before_mute");
                     if muted {
@@ -3482,7 +3403,7 @@ impl App {
     pub fn ui_lightbox(&mut self, ctx: &egui::Context) {
         let Some(mut lb) = self.lightbox else { return };
         let appear = anim::appear_t(ctx, egui::Id::new("lightbox"), anim::NORMAL);
-        let screen = ctx.content_rect();
+        let screen = super::titlebar::body_rect(ctx);
 
         // Neighbouring images in the current folder.
         let table = self.row_table();
@@ -3596,7 +3517,7 @@ impl App {
                 let xresp = ui.interact(xr, egui::Id::new("lb_close"), Sense::click());
                 let xt = anim::hover_t(ui.ctx(), xresp.id.with("hov"), xresp.hovered());
                 painter.circle_filled(xr.center(), 17.0, Color32::from_white_alpha((20.0 + 30.0 * xt) as u8));
-                super::icons::paint(ui, xr.shrink(10.0), super::icons::Icon::Close, Color32::WHITE, Color32::BLACK, 1.6);
+                super::icons::paint(ui, xr.shrink(10.0), super::icons::Icon::Close, Color32::WHITE);
                 if xresp.on_hover_text(tr!("Close (Esc)")).clicked() {
                     close = true;
                 }
@@ -3612,8 +3533,6 @@ impl App {
                             Rect::from_center_size(r.center(), Vec2::splat(20.0)),
                             if dir < 0 { super::icons::Icon::ChevronLeft } else { super::icons::Icon::ChevronRight },
                             Color32::from_white_alpha((150.0 + 100.0 * t) as u8),
-                            Color32::BLACK,
-                            2.0,
                         );
                         if br.clicked() {
                             step = dir;
@@ -3703,7 +3622,7 @@ impl App {
                                         );
                                     }
                                     let color = anim::lerp_color(anim::lerp_color(p.text_muted, p.text, ht), p.accent, at);
-                                    super::icons::paint(ui, rect.shrink2(Vec2::new(5.0, 4.0)), view_icon(mode), color, p.header, 1.3);
+                                    super::icons::paint(ui, rect.shrink2(Vec2::new(5.0, 4.0)), view_icon(mode), color);
                                     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
                                     if resp.on_hover_text(label).clicked() {
                                         self.settings.set_view(mode);
@@ -3893,7 +3812,7 @@ impl App {
             (title, sub, super::icons::Icon::New)
         };
 
-        let screen = ctx.content_rect();
+        let screen = super::titlebar::body_rect(ctx);
         egui::Area::new(egui::Id::new("drop_overlay_area"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -3927,8 +3846,6 @@ impl App {
                     badge.shrink(22.0),
                     icon,
                     anim::with_alpha(p.accent, t),
-                    p.bg,
-                    2.0,
                 );
                 painter.text(
                     Pos2::new(c.x, c.y + 28.0),
@@ -4131,7 +4048,7 @@ impl App {
             .anchor(Align2::LEFT_TOP, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.painter().rect_filled(
-                    ctx.content_rect(),
+                    super::titlebar::body_rect(ctx),
                     0,
                     anim::with_alpha(
                         if p.dark {

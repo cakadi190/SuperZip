@@ -106,6 +106,11 @@ fn read_end<R: Read + Seek>(r: &mut R, end_of: u64, volume_start: &dyn Fn(u32) -
         end.cd_size = le64(&z, 40);
         end.cd_offset = le64(&z, 48);
     }
+    // The directory is read into memory whole: a made-up size must not ask for
+    // more than the archive itself could hold.
+    if end.cd_size > end_of {
+        return Err(bad("bad central directory size"));
+    }
     Ok(end)
 }
 

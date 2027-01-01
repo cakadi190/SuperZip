@@ -276,7 +276,7 @@ pub fn show(ui: &mut Ui, p: &Palette, doc: &Doc) -> Option<String> {
                     let r = Rect::from_center_size(Pos2::new(x - 1.0, y), Vec2::splat(12.0));
                     if done {
                         ui.painter().rect_filled(r, CornerRadius::same(3), p.accent);
-                        crate::ui::icons::paint(ui, r.shrink(1.5), crate::ui::icons::Icon::Check, p.accent_text, p.accent, 1.6);
+                        crate::ui::icons::paint(ui, r.shrink(1.5), crate::ui::icons::Icon::Check, p.accent_text);
                     } else {
                         ui.painter().rect_stroke(r, CornerRadius::same(3), Stroke::new(1.2_f32, p.border_strong), egui::StrokeKind::Inside);
                     }

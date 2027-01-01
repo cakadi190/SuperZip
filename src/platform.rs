@@ -1,6 +1,6 @@
-//! Small Windows platform helpers: system theme, title bar colour, recycle bin.
+//! Small platform helpers: system theme, title bar colour, recycle bin.
 
-/// Whether Windows is configured to use light mode for applications.
+/// Whether the desktop is set to light mode for applications.
 pub fn system_prefers_light() -> bool {
     #[cfg(windows)]
     {
@@ -46,7 +46,198 @@ pub fn system_prefers_light() -> bool {
     }
     #[cfg(not(windows))]
     {
-        true
+        use std::sync::atomic::Ordering;
+        linux_theme::READ.call_once(|| {
+            linux_theme::LIGHT.store(linux_theme::read().unwrap_or(true), Ordering::Relaxed);
+        });
+        linux_theme::LIGHT.load(Ordering::Relaxed)
+    }
+}
+
+/// Repaint `ctx` when the desktop switches between light and dark. Windows
+/// reports this through winit, so only other systems need a watcher.
+pub fn watch_system_theme(ctx: &eframe::egui::Context) {
+    #[cfg(not(windows))]
+    linux_theme::watch(ctx.clone());
+    #[cfg(windows)]
+    let _ = ctx;
+}
+
+/// Check the theme again, for desktops whose changes the watcher never hears
+/// about. Call when the window regains focus.
+pub fn refresh_system_theme(ctx: &eframe::egui::Context) {
+    #[cfg(not(windows))]
+    linux_theme::refresh(ctx.clone());
+    #[cfg(windows)]
+    let _ = ctx;
+}
+
+/// Stop the watcher started by [`watch_system_theme`].
+pub fn stop_watching_system_theme() {
+    #[cfg(not(windows))]
+    linux_theme::stop();
+}
+
+/// The colour scheme from the XDG settings portal, which GNOME, KDE and
+/// others implement. winit does not report it on Linux.
+#[cfg(not(windows))]
+mod linux_theme {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once};
+
+    pub static LIGHT: AtomicBool = AtomicBool::new(true);
+    pub static READ: Once = Once::new();
+    static MONITOR: Mutex<Option<Child>> = Mutex::new(None);
+
+    const PORTAL: [&str; 5] = [
+        "--session",
+        "--dest",
+        "org.freedesktop.portal.Desktop",
+        "--object-path",
+        "/org/freedesktop/portal/desktop",
+    ];
+
+    fn output(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program).args(args).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// `<uint32 1>` is dark and 2 light. 0 is "no preference", which older
+    /// and lighter desktops report even with a dark theme, so it says nothing.
+    fn parse_portal(text: &str) -> Option<bool> {
+        match text.split("uint32 ").nth(1)?.chars().next()? {
+            '1' => Some(false),
+            '2' => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Dark themes say so in their name ("Adwaita-dark", "BreezeDark").
+    fn light_by_name(theme: &str) -> Option<bool> {
+        let theme = theme.trim().trim_matches('\'').to_ascii_lowercase();
+        (!theme.is_empty()).then(|| !theme.contains("dark"))
+    }
+
+    /// The colour scheme name in KDE's `kdeglobals`.
+    fn kde_scheme() -> Option<String> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))?;
+        let text = std::fs::read_to_string(config.join("kdeglobals")).ok()?;
+        text.lines().find_map(|l| l.strip_prefix("ColorScheme=").map(str::to_string))
+    }
+
+    /// The theme name, for desktops without a colour scheme setting.
+    fn theme_name() -> Option<String> {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_uppercase();
+        if desktop.contains("KDE") {
+            return kde_scheme();
+        }
+        if desktop.contains("XFCE") {
+            return output("xfconf-query", &["-c", "xsettings", "-p", "/Net/ThemeName"]);
+        }
+        let schema = if desktop.contains("CINNAMON") {
+            "org.cinnamon.desktop.interface"
+        } else if desktop.contains("MATE") {
+            "org.mate.interface"
+        } else {
+            "org.gnome.desktop.interface"
+        };
+        output("gsettings", &["get", schema, "gtk-theme"])
+    }
+
+    /// Whether light mode is wanted, if the desktop says: the portal (GNOME,
+    /// KDE, COSMIC…), then GNOME's setting, then the theme's name.
+    pub fn read() -> Option<bool> {
+        let mut args = vec!["call"];
+        args.extend(PORTAL);
+        args.extend([
+            "--method",
+            "org.freedesktop.portal.Settings.Read",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ]);
+        output("gdbus", &args)
+            .and_then(|t| parse_portal(&t))
+            .or_else(|| {
+                let scheme = output("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"])?;
+                if scheme.contains("prefer-dark") {
+                    Some(false)
+                } else {
+                    scheme.contains("prefer-light").then_some(true)
+                }
+            })
+            .or_else(|| theme_name().and_then(|t| light_by_name(&t)))
+    }
+
+    /// Read again off the UI thread, for desktops that send no signal.
+    pub fn refresh(ctx: eframe::egui::Context) {
+        std::thread::spawn(move || {
+            let light = read().unwrap_or(true);
+            READ.call_once(|| {});
+            if LIGHT.swap(light, Ordering::Relaxed) != light {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn watch(ctx: eframe::egui::Context) {
+        let mut monitor = MONITOR.lock().unwrap();
+        if monitor.is_some() {
+            return;
+        }
+        let spawned = Command::new("gdbus")
+            .arg("monitor")
+            .args(PORTAL)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = spawned else { return };
+        let Some(out) = child.stdout.take() else { return };
+        *monitor = Some(child);
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if !(line.contains("SettingChanged") && line.contains("'color-scheme'")) {
+                    continue;
+                }
+                if let Some(light) = parse_portal(&line) {
+                    READ.call_once(|| {});
+                    LIGHT.store(light, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    pub fn stop() {
+        if let Some(mut child) = MONITOR.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{light_by_name, parse_portal};
+
+        #[test]
+        fn portal_replies() {
+            assert_eq!(parse_portal("(<<uint32 1>>,)"), Some(false));
+            assert_eq!(parse_portal("(<<uint32 2>>,)"), Some(true));
+            assert_eq!(parse_portal("(<<uint32 0>>,)"), None);
+            assert_eq!(parse_portal("Error: no portal"), None);
+        }
+
+        #[test]
+        fn theme_names() {
+            assert_eq!(light_by_name("'Yaru-dark'\n"), Some(false));
+            assert_eq!(light_by_name("BreezeDark"), Some(false));
+            assert_eq!(light_by_name("Adwaita"), Some(true));
+            assert_eq!(light_by_name("''"), None);
+        }
     }
 }
 
@@ -93,6 +284,9 @@ pub fn apply_title_bar(bar: TitleBar) {
         let rgb = |(r, g, b): (u8, u8, u8)| (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
         set(35, rgb(bar.caption));
         set(36, rgb(bar.text));
+        // 33 = DWMWA_WINDOW_CORNER_PREFERENCE, 2 = round: the custom title
+        // bar must not cost the window its Windows 11 corners.
+        set(33, 2);
     }
 }
 

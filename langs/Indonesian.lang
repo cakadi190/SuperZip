@@ -632,6 +632,7 @@ This file is too large to preview = File ini terlalu besar untuk pratinjau
 
 ; ---- src/settings.rs ----
 Follow Windows = Ikuti Windows
+Follow system = Ikuti sistem
 Light = Terang
 Dark = Gelap
 Blue = Biru
